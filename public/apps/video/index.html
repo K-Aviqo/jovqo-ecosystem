@@ -1,0 +1,448 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>JOVQO 视频 / JOVQO Video</title>
+  <meta name="description" content="JOVQO Video: open free-tier video APIs (Internet Archive, Pexels) + local HTML5 cinema player with explicit quota disclosure and zero fake data.">
+  <link rel="stylesheet" href="/css/jovqo-theme.css">
+  <style>
+    .video-layout { display: grid; grid-template-columns: 1fr 360px; gap: 18px; align-items: start; }
+    @media (max-width: 1060px) { .video-layout { grid-template-columns: 1fr; } }
+    .video-stage { position: relative; width: 100%; aspect-ratio: 16 / 9; background: #030a07; border-radius: 16px; overflow: hidden; border: 1px solid var(--glass-border-strong); display: grid; place-items: center; }
+    .video-stage video { width: 100%; height: 100%; object-fit: contain; display: none; }
+    .sub-overlay { position: absolute; left: 6%; right: 6%; bottom: 22px; text-align: center; pointer-events: none; }
+    .sub-pill { display: inline-block; padding: 6px 15px; border-radius: 10px; background: rgba(4, 15, 11, 0.82); border: 1px solid rgba(212, 175, 55, 0.3); color: var(--gold-300); font-size: 16px; font-weight: 600; }
+    .vid-card { padding: 10px 12px; border-radius: 10px; background: rgba(9, 28, 22, 0.55); border: 1px solid rgba(255,255,255,0.06); cursor: pointer; }
+    .vid-card:hover { border-color: rgba(212, 175, 55, 0.38); }
+  </style>
+</head>
+<body>
+  <div class="jovqo-shell">
+    <header class="jovqo-topbar" id="topbar"></header>
+    <main class="jovqo-main">
+      <div class="quota-banner" id="vid-banner"></div>
+
+      <div class="video-layout">
+        <div class="flex-col" style="gap:14px;">
+          <div class="video-stage" id="stage-wrap">
+            <video id="video-el" playsinline crossorigin="anonymous"></video>
+            <div id="empty-stage" style="text-align:center;padding:30px;color:var(--ink-muted);"></div>
+            <div class="sub-overlay" id="sub-overlay"></div>
+          </div>
+
+          <div class="glass-panel" style="padding:14px 18px;">
+            <div class="flex-row" style="gap:10px;margin-bottom:8px;">
+              <span class="mono text-gold" id="v-cur" style="font-size:12px;width:44px;">00:00</span>
+              <input type="range" class="jovqo-range" id="v-seek" min="0" max="100" step="0.1" value="0" style="flex:1;">
+              <span class="mono text-muted" id="v-dur" style="font-size:12px;width:44px;">00:00</span>
+            </div>
+            <div class="flex-between" style="flex-wrap:wrap;gap:8px;">
+              <div class="flex-row" style="flex-wrap:wrap;gap:6px;">
+                <button class="btn btn-gold btn-sm" id="btn-play"></button>
+                <button class="btn btn-glass btn-sm" id="btn-b5">-5s</button>
+                <button class="btn btn-glass btn-sm" id="btn-f5">+5s</button>
+                <select class="select" id="v-speed" style="width:auto;padding:4px 8px;font-size:12px;">
+                  <option value="0.5">0.5x</option>
+                  <option value="1" selected>1.0x</option>
+                  <option value="1.5">1.5x</option>
+                  <option value="2">2.0x</option>
+                  <option value="3">3.0x</option>
+                </select>
+                <button class="btn btn-glass btn-sm" id="btn-ab"></button>
+              </div>
+              <div class="flex-row" style="flex-wrap:wrap;gap:6px;">
+                <label class="btn btn-glass btn-sm" style="cursor:pointer;" id="lbl-sub-up"></label>
+                <button class="btn btn-glass btn-sm" id="btn-snap"></button>
+                <button class="btn btn-glass btn-sm" id="btn-bm"></button>
+                <button class="btn btn-glass btn-sm" id="btn-pip"></button>
+                <button class="btn btn-glass btn-sm" id="btn-fs"></button>
+              </div>
+            </div>
+          </div>
+
+          <div class="glass-panel" style="padding:16px 18px;">
+            <div class="flex-between" style="margin-bottom:10px;flex-wrap:wrap;gap:8px;">
+              <strong class="text-gold" id="lbl-color"></strong>
+              <div class="flex-row">
+                <button class="btn btn-glass btn-sm" id="btn-lut"></button>
+                <button class="btn btn-glass btn-sm" id="btn-flip"></button>
+                <button class="btn btn-ghost btn-sm" id="btn-flt-rst"></button>
+              </div>
+            </div>
+            <div class="grid-3">
+              <div><div class="form-label"><span id="lbl-br-txt"></span> <span class="mono text-gold" id="l-br">100%</span></div><input type="range" class="jovqo-range" id="f-br" min="50" max="160" value="100" style="width:100%;"></div>
+              <div><div class="form-label"><span id="lbl-ct-txt"></span> <span class="mono text-gold" id="l-ct">100%</span></div><input type="range" class="jovqo-range" id="f-ct" min="50" max="160" value="100" style="width:100%;"></div>
+              <div><div class="form-label"><span id="lbl-st-txt"></span> <span class="mono text-gold" id="l-st">100%</span></div><input type="range" class="jovqo-range" id="f-st" min="0" max="200" value="100" style="width:100%;"></div>
+            </div>
+          </div>
+        </div>
+
+        <aside class="glass-panel" style="padding:16px;display:flex;flex-direction:column;gap:12px;">
+          <strong class="text-gold" id="lbl-open-search"></strong>
+          <div class="flex-col" style="gap:8px;" id="vid-search-controls"></div>
+          <div class="tab-bar" style="margin-bottom:0;padding-bottom:8px;" id="vid-tabs"></div>
+          <div id="vid-right-list" class="flex-col" style="gap:8px;max-height:460px;overflow-y:auto;"></div>
+        </aside>
+      </div>
+    </main>
+  </div>
+
+  <script src="/js/jovqo-i18n.js"></script>
+  <script src="/js/jovqo-core.js"></script>
+  <script>
+    (function () {
+      'use strict';
+
+      const L = (zh, en) => (JOVQO.lang() === 'en' ? en : zh);
+
+      let state = null;
+      let rightTab = 'search';
+      let providerVal = 'archive';
+      let queryVal = '';
+      let searchResults = [];
+      let lastError = '';
+      let currentTitle = '';
+      let subtitles = [];
+      let abA = null, abB = null;
+      let pineLut = false, flipX = false;
+
+      const video = document.getElementById('video-el');
+
+      function renderTop() {
+        document.title = L('JOVQO 视频 — 开放片源与本地高清影院', 'JOVQO Video — Open Free-Tier Streams & Local Cinema');
+        JOVQO.renderTopbar(document.getElementById('topbar'), {
+          productId: 'video',
+          title: { 'zh-CN': 'JOVQO 视频', en: 'JOVQO Video' },
+          subtitle: { 'zh-CN': '开放片源 (Internet Archive / Pexels) + 本地高清影院', en: 'Open Streams (Internet Archive / Pexels) + Local HTML5 Cinema' }
+        });
+      }
+
+      function updatePlayBtn() {
+        document.getElementById('btn-play').textContent = video.paused ? L('▶ 播放', '▶ Play') : L('⏸ 暂停', '⏸ Pause');
+      }
+
+      function updateAbBtn() {
+        const b = document.getElementById('btn-ab');
+        if (abA === null) { b.textContent = L('A-B 循环：关', 'A-B Loop: Off'); b.classList.remove('btn-gold'); }
+        else if (abB === null) { b.textContent = `A=${JOVQO.formatDuration(abA)}→B`; b.classList.add('btn-gold'); }
+        else { b.textContent = `A-B: ${JOVQO.formatDuration(abA)}-${JOVQO.formatDuration(abB)}`; b.classList.add('btn-gold'); }
+      }
+
+      function renderChrome() {
+        renderTop();
+        const q = state.quotas;
+        document.getElementById('vid-banner').innerHTML = `
+          <div style="flex:1;min-width:260px;">
+            <strong>${L('开放视频片源免费额度上限明示（绝不标无限 · 超限双语提示不造假）', 'Open Video Free-Tier Limits (Never Claimed Unlimited · Honest Bilingual Errors)')}</strong>
+            <div class="text-muted" style="margin-top:4px;font-size:12px;">
+              ${L(
+                `Internet Archive 免Key 公益限流(单次≤18·今日${q.archive.usedToday}) ｜ Pexels 需免费Key 200次/时·20,000次/月(今日${q.pexels.usedToday}) ｜ 本地/直链受本机磁盘与浏览器解码限制`,
+                `Internet Archive: No Key fair-use (≤18/query · today ${q.archive.usedToday}) | Pexels: Free Key 200 req/hr & 20k/mo (today ${q.pexels.usedToday}) | Local/URL: bounded by local disk & browser codecs`
+              )}
+            </div>
+          </div>
+          <div class="flex-row" style="flex-wrap:wrap;">
+            <button class="btn btn-glass btn-sm" id="btn-quota-det">${L('额度与许可详情', 'Limits & License')}</button>
+            <button class="btn btn-glass btn-sm" id="btn-pexels-cfg">${L('配置 Pexels Key', 'Pexels Key')}</button>
+            <button class="btn btn-glass btn-sm" id="btn-open-url">${L('打开视频直链', 'Open Direct URL')}</button>
+            <label class="btn btn-gold btn-sm" style="cursor:pointer;">${L('⬆ 播放本地视频', '⬆ Local Video')}<input type="file" id="local-vid-input" accept="video/*" style="display:none;"></label>
+          </div>
+        `;
+        document.getElementById('btn-quota-det').onclick = () => JOVQO.openQuotaModal('video');
+        document.getElementById('btn-pexels-cfg').onclick = openPexelsModal;
+        document.getElementById('btn-open-url').onclick = openDirectUrlModal;
+        document.getElementById('local-vid-input').onchange = (e) => {
+          const f = e.target.files[0];
+          if (f) loadVideoSource(URL.createObjectURL(f), f.name);
+        };
+
+        document.getElementById('empty-stage').innerHTML = `
+          <div style="font-size:16px;color:var(--gold-300);font-weight:600;margin-bottom:8px;">${L('尚未加载真实视频流', 'No Video Loaded Yet')}</div>
+          <div style="font-size:13px;">${L('请在右侧检索 Internet Archive / Pexels 开放影片，或点击上方「播放本地视频 / 打开视频直链」。', 'Search Internet Archive / Pexels on the right, or click "Local Video" / "Open Direct URL" above.')}</div>
+        `;
+
+        updatePlayBtn();
+        updateAbBtn();
+        document.getElementById('lbl-sub-up').innerHTML = `${L('挂载字幕 (.srt/.vtt)', 'Subtitles (.srt/.vtt)')}<input type="file" id="sub-upload" accept=".srt,.vtt" style="display:none;">`;
+        document.getElementById('sub-upload').onchange = handleSubUpload;
+        document.getElementById('btn-snap').textContent = L('📷 截帧 PNG', '📷 Snapshot PNG');
+        document.getElementById('btn-bm').textContent = L('🔖 记书签', '🔖 Bookmark');
+        document.getElementById('btn-pip').textContent = L('画中画', 'PiP');
+        document.getElementById('btn-fs').textContent = L('⛶ 全屏', '⛶ Fullscreen');
+
+        document.getElementById('lbl-color').textContent = L('实时影院调色与画面滤镜', 'Real-Time Cinema Color & Filters');
+        document.getElementById('btn-lut').textContent = L('深松电影 LUT', 'Pine Cinema LUT');
+        document.getElementById('btn-flip').textContent = L('镜像翻转', 'Flip H');
+        document.getElementById('btn-flt-rst').textContent = L('重置', 'Reset');
+        document.getElementById('lbl-br-txt').textContent = L('亮度', 'Brightness');
+        document.getElementById('lbl-ct-txt').textContent = L('对比度', 'Contrast');
+        document.getElementById('lbl-st-txt').textContent = L('饱和度', 'Saturation');
+
+        document.getElementById('lbl-open-search').textContent = L('开放影视实时检索', 'Open Video Search');
+        document.getElementById('vid-search-controls').innerHTML = `
+          <select class="select" id="vid-provider">
+            <option value="archive" ${providerVal==='archive'?'selected':''}>${L('Internet Archive 公共影视 (免Key · 单次≤18)', 'Internet Archive (No Key · ≤18/query)')}</option>
+            <option value="pexels" ${providerVal==='pexels'?'selected':''}>${L('Pexels Free Video (免费Key · 200次/时)', 'Pexels Free Video (Free Key · 200/hr)')}</option>
+          </select>
+          <div class="flex-row">
+            <input class="input" id="vid-query" value="${JOVQO.escapeHtml(queryVal)}" placeholder="${L('关键词（如 NASA / Blender / Nature）', 'Keywords (e.g. NASA / Blender / Nature)')}">
+            <button class="btn btn-gold btn-sm" id="btn-vid-search">${L('搜索', 'Search')}</button>
+          </div>
+        `;
+        document.getElementById('vid-provider').onchange = (e) => { providerVal = e.target.value; };
+        document.getElementById('vid-query').oninput = (e) => { queryVal = e.target.value; };
+        document.getElementById('vid-query').onkeydown = (e) => { if (e.key === 'Enter') doSearch(); };
+        document.getElementById('btn-vid-search').onclick = doSearch;
+
+        document.getElementById('vid-tabs').innerHTML = `
+          <button class="tab-btn ${rightTab==='search'?'active':''}" data-vtab="search">${L('检索结果', 'Results')}</button>
+          <button class="tab-btn ${rightTab==='saved'?'active':''}" data-vtab="saved">${L('我的片库', 'Library')} (${state.videos.length})</button>
+          <button class="tab-btn ${rightTab==='bookmarks'?'active':''}" data-vtab="bookmarks">${L('时间书签', 'Bookmarks')} (${state.bookmarks.length})</button>
+        `;
+        document.querySelectorAll('[data-vtab]').forEach((b) => {
+          b.onclick = () => { rightTab = b.dataset.vtab; renderChrome(); renderRight(); };
+        });
+      }
+
+      function applyFilters() {
+        const br = document.getElementById('f-br').value;
+        const ct = document.getElementById('f-ct').value;
+        const st = document.getElementById('f-st').value;
+        document.getElementById('l-br').textContent = br + '%';
+        document.getElementById('l-ct').textContent = ct + '%';
+        document.getElementById('l-st').textContent = st + '%';
+        video.style.filter = `brightness(${br}%) contrast(${ct}%) saturate(${st}%) ${pineLut ? 'sepia(20%) hue-rotate(95deg) saturate(125%)' : ''}`;
+        video.style.transform = flipX ? 'scaleX(-1)' : '';
+      }
+
+      function loadVideoSource(url, title) {
+        currentTitle = title || url;
+        document.getElementById('empty-stage').style.display = 'none';
+        video.style.display = 'block';
+        video.src = url;
+        video.playbackRate = Number(document.getElementById('v-speed').value);
+        video.play().catch(() => {});
+        JOVQO.toast(L(`已载入真实视频：${currentTitle}`, `Loaded video: ${currentTitle}`), 'success');
+      }
+
+      function renderRight() {
+        const box = document.getElementById('vid-right-list');
+        if (rightTab === 'search') {
+          if (lastError) {
+            box.innerHTML = `<div class="glass-subtle" style="padding:14px;border-color:rgba(217,83,95,0.45);color:#ff9ba2;font-size:12.5px;"><strong>${L('上游视频源不可用或已达限流上限（绝不以假数据掩盖）：', 'Upstream video API unavailable or rate-limited (zero fake fallback):')}</strong><div style="margin-top:5px;">${JOVQO.escapeHtml(lastError)}</div><div class="text-muted" style="margin-top:6px;font-size:11.5px;">${L('降级方案：等待窗口重置、切换数据源，或播放本地视频 / 直链 MP4。', 'Fallback: wait for rate window reset, switch source, or play local files / direct MP4 URLs.')}</div></div>`;
+            return;
+          }
+          if (!searchResults.length) {
+            box.innerHTML = `<div class="text-muted" style="padding:24px;text-align:center;font-size:12.5px;">${L('输入关键词检索真实开放影视，或点击顶部「播放本地视频」。', 'Enter keywords to search open video APIs, or click "Local Video" above.')}</div>`;
+            return;
+          }
+          box.innerHTML = searchResults.map((v) => `
+            <div class="vid-card" data-play-url="${JOVQO.escapeHtml(v.url)}" data-play-title="${JOVQO.escapeHtml(v.title)}">
+              <div style="font-weight:600;color:var(--gold-300);font-size:13px;">${JOVQO.escapeHtml(v.title)}</div>
+              <div class="flex-between text-muted" style="font-size:11.5px;margin-top:5px;">
+                <span>${JOVQO.escapeHtml(v.source)} · ${JOVQO.escapeHtml(v.resolution)}</span>
+                <button class="btn btn-glass btn-sm" data-save-vid="${JOVQO.escapeHtml(v.id)}">${L('+ 片库', '+ Save')}</button>
+              </div>
+            </div>
+          `).join('');
+          box.querySelectorAll('.vid-card').forEach((c) => {
+            c.onclick = (e) => { if (!e.target.closest('button')) loadVideoSource(c.dataset.playUrl, c.dataset.playTitle); };
+          });
+          box.querySelectorAll('[data-save-vid]').forEach((b) => {
+            b.onclick = async () => {
+              const v = searchResults.find((x) => x.id === b.dataset.saveVid);
+              const r = await JOVQO.api('/api/video/library', { method: 'POST', body: v });
+              state.videos = r.videos;
+              JOVQO.toast(L('已收藏至我的片库', 'Saved to library'), 'success');
+              renderChrome();
+            };
+          });
+          return;
+        }
+
+        if (rightTab === 'saved') {
+          if (!state.videos.length) {
+            box.innerHTML = `<div class="text-muted" style="padding:24px;text-align:center;font-size:12.5px;">${L('片库暂无收藏影片（零预置假视频）。', 'Library is empty (zero fake seed videos).')}</div>`;
+            return;
+          }
+          box.innerHTML = state.videos.map((v) => `
+            <div class="vid-card" data-play-url="${JOVQO.escapeHtml(v.url)}" data-play-title="${JOVQO.escapeHtml(v.title)}">
+              <div class="flex-between">
+                <strong style="color:var(--gold-300);font-size:13px;">${JOVQO.escapeHtml(v.title)}</strong>
+                <button class="btn btn-danger btn-sm" data-del-vid="${v.id}">${L('删', 'Del')}</button>
+              </div>
+              <div class="text-muted" style="font-size:11.5px;margin-top:4px;">${JOVQO.escapeHtml(v.source)} · ${JOVQO.escapeHtml(v.resolution)}</div>
+            </div>
+          `).join('');
+          box.querySelectorAll('.vid-card').forEach((c) => {
+            c.onclick = (e) => { if (!e.target.closest('button')) loadVideoSource(c.dataset.playUrl, c.dataset.playTitle); };
+          });
+          box.querySelectorAll('[data-del-vid]').forEach((b) => {
+            b.onclick = async () => {
+              const r = await JOVQO.api(`/api/video/library/${b.dataset.delVid}`, { method: 'DELETE' });
+              state.videos = r.videos; renderChrome(); renderRight();
+            };
+          });
+          return;
+        }
+
+        if (rightTab === 'bookmarks') {
+          if (!state.bookmarks.length) {
+            box.innerHTML = `<div class="text-muted" style="padding:24px;text-align:center;font-size:12.5px;">${L('播放视频时点击「记书签」即可保存真实时间戳。', 'Click "Bookmark" while playing to save real timestamps.')}</div>`;
+            return;
+          }
+          box.innerHTML = state.bookmarks.map((b) => `
+            <div class="glass-subtle flex-between" style="padding:9px 11px;">
+              <div style="cursor:pointer;" data-jump="${b.time}">
+                <strong style="font-size:12.5px;">${JOVQO.escapeHtml(b.label)}</strong>
+                <div class="text-muted mono" style="font-size:11px;">${JOVQO.formatDuration(b.time)} · ${JOVQO.escapeHtml(b.videoTitle)}</div>
+              </div>
+              <button class="btn btn-danger btn-sm" data-delbm="${b.id}">${L('删', 'Del')}</button>
+            </div>
+          `).join('');
+          box.querySelectorAll('[data-jump]').forEach((el) => { el.onclick = () => { video.currentTime = Number(el.dataset.jump); }; });
+          box.querySelectorAll('[data-delbm]').forEach((b) => {
+            b.onclick = async () => {
+              const r = await JOVQO.api(`/api/video/bookmarks/${b.dataset.delbm}`, { method: 'DELETE' });
+              state.bookmarks = r.bookmarks; renderChrome(); renderRight();
+            };
+          });
+        }
+      }
+
+      async function doSearch() {
+        if (!queryVal.trim()) return JOVQO.toast(L('请输入检索关键词', 'Enter a search query'), 'error');
+        lastError = ''; rightTab = 'search'; renderChrome();
+        document.getElementById('vid-right-list').innerHTML = `<div class="text-gold" style="padding:24px;text-align:center;">${L(`正在查询 ${providerVal} 开放视频库...`, `Querying ${providerVal} open video API...`)}</div>`;
+        try {
+          const r = await JOVQO.api(`/api/video/search?provider=${encodeURIComponent(providerVal)}&q=${encodeURIComponent(queryVal.trim())}`);
+          searchResults = r.items || [];
+          if (r.quotas) state.quotas = r.quotas;
+          renderChrome(); renderRight();
+          JOVQO.toast(L(`已检索到 ${searchResults.length} 部真实影片`, `Found ${searchResults.length} real videos`), 'success');
+        } catch (err) {
+          searchResults = []; lastError = err.message; renderRight();
+        }
+      }
+
+      function openDirectUrlModal() {
+        JOVQO.openModal({
+          title: L('播放真实直链视频 (MP4 / WebM)', 'Play Direct Video URL (MP4 / WebM)'),
+          bodyHtml: `
+            <div class="form-group"><label class="form-label">${L('视频标题', 'Title')}</label><input class="input" id="u-title" placeholder="${L('例如：Big Buck Bunny (Blender 开放电影)', 'e.g. Big Buck Bunny (Blender Open Movie)')}"></div>
+            <div class="form-group"><label class="form-label">${L('视频直链 URL', 'Direct URL')}</label><input class="input mono" id="u-url" placeholder="https://... .mp4 / .webm"></div>
+            <div class="flex-row" style="justify-content:flex-end;"><button class="btn btn-gold" id="u-go">${L('立即播放并加入片库', 'Play & Save')}</button></div>
+          `,
+          onMount(b) {
+            b.querySelector('#u-go').onclick = async () => {
+              const url = b.querySelector('#u-url').value.trim();
+              const title = b.querySelector('#u-title').value.trim() || url;
+              if (!url) return;
+              const r = await JOVQO.api('/api/video/library', { method: 'POST', body: { title, url, source: L('直链视频', 'Direct URL') } });
+              state.videos = r.videos; JOVQO.closeModal(); loadVideoSource(url, title); renderChrome(); renderRight();
+            };
+          }
+        });
+      }
+
+      function openPexelsModal() {
+        JOVQO.openModal({
+          title: L('配置 Pexels 免费视频 API Key', 'Configure Pexels Free API Key'),
+          bodyHtml: `
+            <p class="text-muted" style="font-size:12.5px;">${L('Pexels 官方免费额度上限：<strong>200 次/小时，20,000 次/月</strong>（pexels.com/api），密钥仅存本机，可在隐私面板一键清除。', 'Official Pexels free cap: <strong>200 requests/hour, 20,000/month</strong> (pexels.com/api). Stored locally only; revocable anytime in Privacy.')}</p>
+            <div class="form-group"><label class="form-label">Pexels API Key</label><input class="input mono" id="px-key" value="${JOVQO.escapeHtml((state.config && state.config.pexelsApiKey) || '')}"></div>
+            <div class="flex-row" style="justify-content:flex-end;"><button class="btn btn-gold" id="px-save">${L('保存', 'Save')}</button></div>
+          `,
+          onMount(b) {
+            b.querySelector('#px-save').onclick = async () => {
+              const r = await JOVQO.api('/api/video/config', { method: 'PATCH', body: { pexelsApiKey: b.querySelector('#px-key').value } });
+              state.config = r.config; JOVQO.closeModal(); JOVQO.toast(L('Pexels API Key 已保存', 'Pexels API Key saved'), 'success');
+            };
+          }
+        });
+      }
+
+      function handleSubUpload(e) {
+        const f = e.target.files[0]; if (!f) return;
+        const r = new FileReader();
+        r.onload = () => {
+          const toSec = (s) => { const p = s.replace(',', '.').split(':').map(Number); return p.length === 3 ? p[0]*3600+p[1]*60+p[2] : p[0]*60+p[1]; };
+          subtitles = [];
+          for (const blk of String(r.result).replace(/\r/g, '').split(/\n\n+/)) {
+            const lines = blk.split('\n');
+            const tm = lines.find((l) => l.includes('-->'));
+            if (!tm) continue;
+            const [a, b] = tm.split('-->').map((x) => toSec(x.trim()));
+            const txt = lines.slice(lines.indexOf(tm) + 1).join(' ');
+            if (!isNaN(a) && !isNaN(b) && txt) subtitles.push({ start: a, end: b, txt });
+          }
+          JOVQO.toast(L(`已解析挂载 ${subtitles.length} 条真实字幕`, `Loaded ${subtitles.length} subtitle cues`), 'success');
+        };
+        r.readAsText(f);
+      }
+
+      document.getElementById('btn-play').onclick = () => { if (video.src) { if (video.paused) video.play(); else video.pause(); } };
+      document.getElementById('btn-b5').onclick = () => { video.currentTime = Math.max(0, video.currentTime - 5); };
+      document.getElementById('btn-f5').onclick = () => { video.currentTime = Math.min(video.duration || 0, video.currentTime + 5); };
+      document.getElementById('v-speed').onchange = (e) => { video.playbackRate = Number(e.target.value); };
+      document.getElementById('v-seek').oninput = (e) => { if (video.duration) video.currentTime = (Number(e.target.value) / 100) * video.duration; };
+      document.getElementById('btn-ab').onclick = () => {
+        if (abA === null) abA = video.currentTime;
+        else if (abB === null) abB = Math.max(abA + 1, video.currentTime);
+        else { abA = abB = null; }
+        updateAbBtn();
+      };
+      document.getElementById('btn-snap').onclick = () => {
+        if (!video.videoWidth) return JOVQO.toast(L('请先播放本地或支持 CORS 的视频帧', 'Play a local or CORS-enabled video first'), 'error');
+        try {
+          const c = document.createElement('canvas'); c.width = video.videoWidth; c.height = video.videoHeight;
+          c.getContext('2d').drawImage(video, 0, 0);
+          c.toBlob((blob) => JOVQO.downloadFile(`jovqo-frame-${Math.floor(video.currentTime)}s.png`, blob, 'image/png'));
+          JOVQO.toast(L('已截取高清 PNG 帧', 'PNG frame captured'), 'success');
+        } catch (_) {
+          JOVQO.toast(L('跨域远程流受浏览器安全策略限制无法截帧，本地视频支持完整截帧', 'Cross-origin streams block canvas capture; local videos capture cleanly'), 'error');
+        }
+      };
+      document.getElementById('btn-bm').onclick = async () => {
+        if (!video.src) return JOVQO.toast(L('请先载入视频', 'Load a video first'), 'error');
+        const r = await JOVQO.api('/api/video/bookmarks', { method: 'POST', body: { videoTitle: currentTitle, time: video.currentTime, label: `${L('标记', 'Mark')} ${JOVQO.formatDuration(video.currentTime)}` } });
+        state.bookmarks = r.bookmarks; JOVQO.toast(L('时间书签已保存', 'Bookmark saved'), 'success'); renderChrome(); if (rightTab === 'bookmarks') renderRight();
+      };
+      document.getElementById('btn-pip').onclick = () => {
+        if (document.pictureInPictureElement) document.exitPictureInPicture();
+        else video.requestPictureInPicture?.().catch(() => JOVQO.toast(L('当前环境不支持画中画', 'Picture-in-Picture not supported')));
+      };
+      document.getElementById('btn-fs').onclick = () => {
+        const w = document.getElementById('stage-wrap');
+        if (document.fullscreenElement) document.exitFullscreen(); else w.requestFullscreen?.();
+      };
+      ['f-br', 'f-ct', 'f-st'].forEach((id) => { document.getElementById(id).oninput = applyFilters; });
+      document.getElementById('btn-lut').onclick = (e) => { pineLut = !pineLut; e.target.classList.toggle('btn-gold', pineLut); applyFilters(); };
+      document.getElementById('btn-flip').onclick = (e) => { flipX = !flipX; e.target.classList.toggle('btn-gold', flipX); applyFilters(); };
+      document.getElementById('btn-flt-rst').onclick = () => {
+        document.getElementById('f-br').value = 100; document.getElementById('f-ct').value = 100; document.getElementById('f-st').value = 100;
+        pineLut = false; flipX = false;
+        document.getElementById('btn-lut').classList.remove('btn-gold'); document.getElementById('btn-flip').classList.remove('btn-gold');
+        applyFilters();
+      };
+
+      video.addEventListener('play', updatePlayBtn);
+      video.addEventListener('pause', updatePlayBtn);
+      video.addEventListener('timeupdate', () => {
+        const cur = video.currentTime || 0, dur = video.duration || 0;
+        if (abA !== null && abB !== null && cur >= abB) video.currentTime = abA;
+        document.getElementById('v-cur').textContent = JOVQO.formatDuration(cur);
+        document.getElementById('v-dur').textContent = JOVQO.formatDuration(dur);
+        if (dur > 0) document.getElementById('v-seek').value = ((cur / dur) * 100).toFixed(1);
+        const hit = subtitles.find((s) => cur >= s.start && cur <= s.end);
+        document.getElementById('sub-overlay').innerHTML = hit ? `<span class="sub-pill">${JOVQO.escapeHtml(hit.txt)}</span>` : '';
+      });
+
+      window.addEventListener('jovqo-lang-change', () => { if (state) { renderChrome(); renderRight(); } });
+      window.addEventListener('jovqo-privacy-change', renderTop);
+      JOVQO.api('/api/video/state').then((data) => { state = data; renderChrome(); renderRight(); });
+    })();
+  </script>
+</body>
+</html>

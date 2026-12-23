@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>JOVQO 云盘 / JOVQO Cloud</title>
+  <meta name="description" content="JOVQO Cloud: real local disk storage, AES-256-GCM zero-knowledge vault, and free-tier Cloudflare R2 / Backblaze B2 / WebDAV adapters with explicit quota disclosure.">
+  <link rel="stylesheet" href="/css/jovqo-theme.css">
+  <style>
+    .file-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(225px, 1fr)); gap: 14px; }
+    .file-card { padding: 15px; display: flex; flex-direction: column; gap: 10px; }
+    .drop-zone { border: 1.5px dashed rgba(212, 175, 55, 0.35); border-radius: 14px; padding: 13px 18px; background: rgba(11, 33, 26, 0.4); text-align: center; color: var(--ink-secondary); font-size: 13px; margin-bottom: 14px; transition: all 0.2s; }
+    .drop-zone.over { border-color: var(--gold-400); background: rgba(212, 175, 55, 0.14); color: var(--gold-300); }
+  </style>
+</head>
+<body>
+  <div class="jovqo-shell">
+    <header class="jovqo-topbar" id="topbar"></header>
+    <div class="jovqo-body">
+      <aside class="jovqo-sidebar" id="cloud-sidebar"></aside>
+      <main class="jovqo-main">
+        <div class="quota-banner" id="cloud-banner"></div>
+        <div class="flex-between" style="flex-wrap:wrap;gap:12px;margin-bottom:12px;" id="cloud-toolbar"></div>
+        <div class="drop-zone" id="drop-zone"></div>
+        <div id="cloud-content"></div>
+      </main>
+    </div>
+  </div>
+
+  <script src="/js/jovqo-i18n.js"></script>
+  <script src="/js/jovqo-core.js"></script>
+  <script>
+    (function () {
+      'use strict';
+
+      const L = (zh, en) => (JOVQO.lang() === 'en' ? en : zh);
+      const CAT_MAP = { '图片': 'Image', '文档': 'Document', '音频': 'Audio', '视频': 'Video', '文件': 'File', '数据': 'Data' };
+      const catLabel = (c) => (JOVQO.lang() === 'en' ? (CAT_MAP[c] || c) : c);
+
+      let state = null;
+      let viewScope = 'all';
+      let viewMode = 'grid';
+      let searchKw = '';
+
+      function renderTop() {
+        document.title = L('JOVQO 云盘 — 本机真实磁盘 + R2 / B2 / WebDAV 免费云', 'JOVQO Cloud — Local Disk + Free-Tier R2 / B2 / WebDAV & AES-256 Vault');
+        JOVQO.renderTopbar(document.getElementById('topbar'), {
+          productId: 'cloud',
+          title: { 'zh-CN': 'JOVQO 云盘', en: 'JOVQO Cloud' },
+          subtitle: { 'zh-CN': '真实本机磁盘 + R2/B2/WebDAV 免费云 · AES-256-GCM 保险箱', en: 'Real Local Disk + Free-Tier R2/B2/WebDAV · AES-256-GCM Vault' }
+        });
+      }
+
+      async function loadState() {
+        state = await JOVQO.api('/api/cloud/state');
+        renderAll();
+      }
+
+      function renderBanner() {
+        const d = state.realDisk;
+        const rc = state.remoteConfig;
+        document.getElementById('cloud-banner').innerHTML = `
+          <div style="flex:1;min-width:260px;">
+            <strong>${L('存储后端与免费额度上限明示（绝不标无限 · 真实本机磁盘 + 免费云端适配器）', 'Storage Backends & Official Free-Tier Limits (Never Claimed Unlimited)')}</strong>
+            <div class="text-muted" style="margin-top:4px;font-size:12px;">
+              ${L(
+                `本机磁盘：可用 ${JOVQO.formatBytes(d.free)} / 总计 ${JOVQO.formatBytes(d.total)}（单次 HTTP 上传 ≤30MB）｜ R2：10 GB/月 + 100万写/1000万读 ｜ B2：10 GB + 3倍日下载 ｜ WebDAV：坚果云1GB上/3GB下，自建受宿主机容量限制 ｜ 当前远程：${rc.provider.toUpperCase()}${rc.endpoint ? ' (' + rc.endpoint + ')' : ' (未配置)'}`,
+                `Local Disk: ${JOVQO.formatBytes(d.free)} free / ${JOVQO.formatBytes(d.total)} total (≤30 MB/HTTP upload) | R2: 10 GB/mo, 1M writes, 10M reads | B2: 10 GB, 3x daily download | WebDAV: Jianguoyun 1 GB up/3 GB down; self-hosted bounded by server disk | Remote: ${rc.provider.toUpperCase()}${rc.endpoint ? ' (' + rc.endpoint + ')' : ' (Not configured)'}`
+              )}
+            </div>
+          </div>
+          <div class="flex-row" style="flex-wrap:wrap;">
+            <button class="btn btn-glass btn-sm" id="btn-quota-det">${L('额度与许可详情', 'Limits & License')}</button>
+            <button class="btn btn-glass btn-sm" id="btn-remote-cfg">${L('配置远程免费云 (R2 / B2 / WebDAV)', 'Configure R2 / B2 / WebDAV')}</button>
+          </div>
+        `;
+        document.getElementById('btn-quota-det').onclick = () => JOVQO.openQuotaModal('cloud');
+        document.getElementById('btn-remote-cfg').onclick = openRemoteModal;
+      }
+
+      function renderToolbar() {
+        document.getElementById('cloud-toolbar').innerHTML = `
+          <div class="flex-row" style="flex-wrap:wrap;">
+            <label class="btn btn-gold btn-sm" style="cursor:pointer;">${L('⬆ 上传真实文件', '⬆ Upload Files')}<input type="file" id="cloud-upload-input" multiple style="display:none;"></label>
+            <button class="btn btn-glass btn-sm" id="btn-new-doc">${L('＋ 新建文档', '+ New Document')}</button>
+            <button class="btn btn-glass btn-sm" id="btn-new-folder">${L('📁 新建文件夹', '📁 New Folder')}</button>
+          </div>
+          <div class="flex-row">
+            <input class="input" id="cloud-search" value="${JOVQO.escapeHtml(searchKw)}" placeholder="${L('检索文件名...', 'Search filenames...')}" style="width:210px;">
+            <button class="btn btn-glass btn-sm" id="btn-toggle-view">${viewMode === 'grid' ? L('视图：卡片', 'View: Cards') : L('视图：列表', 'View: Table')}</button>
+          </div>
+        `;
+        document.getElementById('cloud-upload-input').onchange = (e) => { if (e.target.files.length) uploadFiles(Array.from(e.target.files)); };
+        document.getElementById('btn-new-doc').onclick = openNewDocModal;
+        document.getElementById('btn-new-folder').onclick = openNewFolderModal;
+        document.getElementById('cloud-search').oninput = (e) => { searchKw = e.target.value; renderContent(); };
+        document.getElementById('btn-toggle-view').onclick = () => { viewMode = viewMode === 'grid' ? 'list' : 'grid'; renderToolbar(); renderContent(); };
+
+        document.getElementById('drop-zone').textContent = L(
+          '拖拽本机文件至此处直写本地云盘（单次 HTTP 上传上限 30 MB），支持一键 scrypt + AES-256-GCM 零知识加密',
+          'Drop local files here to write to disk (30 MB/file HTTP cap) with one-click scrypt + AES-256-GCM zero-knowledge encryption'
+        );
+      }
+
+      function renderSidebar() {
+        const sb = document.getElementById('cloud-sidebar');
+        const active = state.files.filter((f) => !f.trashed);
+        const trash = state.files.filter((f) => f.trashed);
+        const enc = active.filter((f) => f.encrypted);
+        const d = state.realDisk;
+        const diskUsedPct = d.total > 0 ? Math.min(100, Math.round((d.used / d.total) * 100)) : 0;
+
+        sb.innerHTML = `
+          <div class="nav-section-label">${L('文件视图', 'Views')}</div>
+          <button class="nav-item ${viewScope === 'all' ? 'active' : ''}" data-sc="all"><span>${L('全部文件', 'All Files')}</span><span class="nav-badge">${active.length}</span></button>
+          <button class="nav-item ${viewScope === 'starred' ? 'active' : ''}" data-sc="starred"><span>${L('星标收藏', 'Starred')}</span><span class="nav-badge">${active.filter((f) => f.starred).length}</span></button>
+          <button class="nav-item ${viewScope === 'vault' ? 'active' : ''}" data-sc="vault"><span>${L('AES-256 加密文件', 'AES-256 Vault')}</span><span class="nav-badge">${enc.length}</span></button>
+          <button class="nav-item ${viewScope === 'trash' ? 'active' : ''}" data-sc="trash"><span>${L('回收站', 'Trash')}</span><span class="nav-badge">${trash.length}</span></button>
+
+          <div class="nav-section-label" style="margin-top:8px;">${L('目录', 'Folders')}</div>
+          ${state.folders.map((fl) => `
+            <button class="nav-item ${viewScope === 'folder:' + fl.id ? 'active' : ''}" data-sc="folder:${fl.id}">
+              <span>📁 ${JOVQO.escapeHtml(fl.id === 'fld_root' ? L('根目录', 'Root') : fl.name)}</span>
+            </button>
+          `).join('')}
+
+          <div style="margin-top:auto;padding:12px 10px;border-top:1px solid var(--glass-border-soft);">
+            <div class="flex-between" style="font-size:11.5px;margin-bottom:5px;">
+              <span class="text-muted">${L('云盘已存', 'Vault Used')}</span>
+              <span class="mono text-gold">${JOVQO.formatBytes(state.usedBytes)}</span>
+            </div>
+            <div class="flex-between" style="font-size:11px;margin-bottom:6px;">
+              <span class="text-muted">${L('宿主机真实磁盘', 'Host Disk Free')}</span>
+              <span class="mono text-jade">${JOVQO.formatBytes(d.free)}</span>
+            </div>
+            <div class="progress-track"><div class="progress-fill" style="width:${diskUsedPct}%;"></div></div>
+          </div>
+        `;
+        sb.querySelectorAll('[data-sc]').forEach((b) => {
+          b.onclick = () => { viewScope = b.dataset.sc; renderSidebar(); renderContent(); };
+        });
+      }
+
+      function getFiles() {
+        let list = state.files;
+        if (viewScope === 'trash') list = list.filter((f) => f.trashed);
+        else {
+          list = list.filter((f) => !f.trashed);
+          if (viewScope === 'starred') list = list.filter((f) => f.starred);
+          else if (viewScope === 'vault') list = list.filter((f) => f.encrypted);
+          else if (viewScope.startsWith('folder:')) list = list.filter((f) => f.folderId === viewScope.slice(7));
+        }
+        if (searchKw) {
+          const q = searchKw.toLowerCase();
+          list = list.filter((f) => f.name.toLowerCase().includes(q));
+        }
+        return list;
+      }
+
+      function renderButtons(f) {
+        if (f.trashed) {
+          return `<button class="btn btn-jade btn-sm" data-restore="${f.id}">${L('还原', 'Restore')}</button>
+                  <button class="btn btn-danger btn-sm" data-purge="${f.id}">${L('彻底删除', 'Purge')}</button>`;
+        }
+        return `
+          <button class="btn btn-glass btn-sm" data-preview="${f.id}">${L('预览', 'Preview')}</button>
+          <a class="btn btn-glass btn-sm" href="/api/cloud/files/${f.id}/content?download=1">${L('下载', 'Download')}</a>
+          <button class="btn ${f.encrypted ? 'btn-gold' : 'btn-glass'} btn-sm" data-enc="${f.id}">${f.encrypted ? L('解密', 'Decrypt') : L('加密', 'Encrypt')}</button>
+          <button class="btn btn-danger btn-sm" data-trash="${f.id}">${L('删', 'Del')}</button>
+        `;
+      }
+
+      function renderContent() {
+        const box = document.getElementById('cloud-content');
+        const files = getFiles();
+        if (!files.length) {
+          box.innerHTML = `<div class="glass-panel" style="padding:46px;text-align:center;color:var(--ink-muted);">${L('当前目录为空（零预置假文件）。点击「上传真实文件」或「新建文档」开始存储真实数据。', 'Folder is empty (zero fake seed files). Click "Upload Files" or "New Document" to write real data to disk.')}</div>`;
+          return;
+        }
+
+        if (viewMode === 'list') {
+          box.innerHTML = `
+            <div class="table-wrap"><table class="jovqo-table">
+              <thead><tr><th>${L('文件名', 'Name')}</th><th>${L('类型', 'Type')}</th><th>${L('真实大小', 'Size')}</th><th>${L('加密态', 'Cipher')}</th><th>${L('更新时间', 'Updated')}</th><th>${L('操作', 'Actions')}</th></tr></thead>
+              <tbody>
+                ${files.map((f) => `
+                  <tr>
+                    <td><strong>${JOVQO.escapeHtml(f.name)}</strong></td>
+                    <td><span class="badge badge-muted">${JOVQO.escapeHtml(catLabel(f.category))}</span></td>
+                    <td class="mono">${JOVQO.formatBytes(f.size)}</td>
+                    <td>${f.encrypted ? '<span class="badge badge-gold">AES-256-GCM</span>' : `<span class="badge badge-jade">${L('明文', 'Plain')}</span>`}</td>
+                    <td class="mono text-muted">${JOVQO.formatTime(f.updatedAt)}</td>
+                    <td>${renderButtons(f)}</td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table></div>
+          `;
+        } else {
+          box.innerHTML = `
+            <div class="file-grid">
+              ${files.map((f) => `
+                <div class="glass-card interactive file-card">
+                  <div class="flex-between">
+                    <span class="badge ${f.encrypted ? 'badge-gold' : 'badge-muted'}">${f.encrypted ? L('AES-256 密文', 'AES-256 Vault') : JOVQO.escapeHtml(catLabel(f.category))}</span>
+                    <button class="btn btn-ghost btn-sm" data-star="${f.id}" style="color:${f.starred ? 'var(--gold-400)' : 'var(--ink-muted)'};">${f.starred ? '★' : '☆'}</button>
+                  </div>
+                  <div style="font-weight:600;word-break:break-word;min-height:36px;">${JOVQO.escapeHtml(f.name)}</div>
+                  <div class="mono text-muted" style="font-size:11.5px;">${JOVQO.formatBytes(f.size)} · ${JOVQO.formatTime(f.updatedAt)}</div>
+                  <div class="flex-row" style="flex-wrap:wrap;gap:5px;">${renderButtons(f)}</div>
+                </div>
+              `).join('')}
+            </div>
+          `;
+        }
+        wireActions(box);
+      }
+
+      function wireActions(root) {
+        root.querySelectorAll('[data-star]').forEach((b) => {
+          b.onclick = async () => {
+            const f = state.files.find((x) => x.id === b.dataset.star);
+            const r = await JOVQO.api(`/api/cloud/files/${f.id}`, { method: 'PATCH', body: { starred: !f.starred } });
+            state.files = r.files; renderSidebar(); renderContent();
+          };
+        });
+        root.querySelectorAll('[data-trash]').forEach((b) => {
+          b.onclick = async () => {
+            const r = await JOVQO.api(`/api/cloud/files/${b.dataset.trash}`, { method: 'PATCH', body: { trashed: true } });
+            state.files = r.files; JOVQO.toast(L('已移入回收站', 'Moved to trash')); renderSidebar(); renderContent();
+          };
+        });
+        root.querySelectorAll('[data-restore]').forEach((b) => {
+          b.onclick = async () => {
+            const r = await JOVQO.api(`/api/cloud/files/${b.dataset.restore}`, { method: 'PATCH', body: { trashed: false } });
+            state.files = r.files; JOVQO.toast(L('已恢复文件', 'File restored'), 'success'); renderSidebar(); renderContent();
+          };
+        });
+        root.querySelectorAll('[data-purge]').forEach((b) => {
+          b.onclick = async () => {
+            await JOVQO.api(`/api/cloud/files/${b.dataset.purge}`, { method: 'DELETE' });
+            JOVQO.toast(L('已从磁盘永久删除', 'Permanently deleted from disk')); loadState();
+          };
+        });
+        root.querySelectorAll('[data-enc]').forEach((b) => {
+          b.onclick = () => {
+            const f = state.files.find((x) => x.id === b.dataset.enc);
+            JOVQO.openModal({
+              title: `${f.encrypted ? L('AES-256-GCM 解密', 'AES-256-GCM Decrypt') : L('AES-256-GCM 加密', 'AES-256-GCM Encrypt')}: ${f.name}`,
+              bodyHtml: `
+                <p class="text-muted" style="font-size:12.5px;">${L('使用 scrypt 派生密钥 + AES-256-GCM 认证加密直接操作磁盘文件，口令永不入库。', 'Uses scrypt key derivation + AES-256-GCM authenticated encryption directly on disk. Passphrase is never stored.')}</p>
+                <div class="form-group"><label class="form-label">${L('输入口令（≥ 4 位）', 'Passphrase (≥ 4 chars)')}</label><input class="input" type="password" id="v-pass"></div>
+                <div class="flex-row" style="justify-content:flex-end;"><button class="btn btn-gold" id="v-go">${f.encrypted ? L('解密', 'Decrypt') : L('加密', 'Encrypt')}</button></div>
+              `,
+              onMount(body) {
+                body.querySelector('#v-go').onclick = async () => {
+                  try {
+                    const r = await JOVQO.api(`/api/cloud/files/${f.id}/encrypt`, { method: 'POST', body: { passphrase: body.querySelector('#v-pass').value } });
+                    state.files = r.files; JOVQO.closeModal();
+                    JOVQO.toast(r.file.encrypted ? L('AES-256-GCM 加密完成', 'AES-256-GCM encryption complete') : L('口令验证通过，已解密还原', 'Decrypted successfully'), 'success');
+                    renderSidebar(); renderContent();
+                  } catch (e) { JOVQO.toast(e.message, 'error'); }
+                };
+              }
+            });
+          };
+        });
+        root.querySelectorAll('[data-preview]').forEach((b) => {
+          b.onclick = async () => {
+            const f = state.files.find((x) => x.id === b.dataset.preview);
+            if (f.encrypted) return JOVQO.toast(L('加密密文请先解密后预览', 'Decrypt file before previewing'), 'error');
+            const url = `/api/cloud/files/${f.id}/content`;
+            let html = '';
+            if (f.category === '图片') html = `<div style="text-align:center;"><img src="${url}" style="max-width:100%;max-height:60vh;border-radius:10px;"></div>`;
+            else {
+              const txt = await fetch(url).then((r) => r.text());
+              html = `<pre class="mono" style="background:rgba(4,14,10,0.82);padding:14px;border-radius:10px;max-height:60vh;overflow:auto;white-space:pre-wrap;font-size:12.5px;color:var(--gold-300);">${JOVQO.escapeHtml(txt.slice(0, 15000))}</pre>`;
+            }
+            JOVQO.openModal({ title: `${L('预览', 'Preview')}: ${f.name}`, width: 720, bodyHtml: html });
+          };
+        });
+      }
+
+      async function uploadFiles(list) {
+        const folderId = viewScope.startsWith('folder:') ? viewScope.slice(7) : 'fld_root';
+        try {
+          for (const f of list) {
+            const b64 = await new Promise((res) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1]); r.readAsDataURL(f); });
+            await JOVQO.api('/api/cloud/upload', { method: 'POST', body: { name: f.name, mime: f.type, folderId, dataBase64: b64 } });
+          }
+          JOVQO.toast(L(`已真实写入 ${list.length} 个文件至本机磁盘`, `Wrote ${list.length} file(s) to local disk`), 'success');
+          loadState();
+        } catch (err) { JOVQO.toast(`${L('上传失败', 'Upload failed')}: ${err.message}`, 'error'); }
+      }
+
+      const dz = document.getElementById('drop-zone');
+      dz.ondragover = (e) => { e.preventDefault(); dz.classList.add('over'); };
+      dz.ondragleave = () => dz.classList.remove('over');
+      dz.ondrop = (e) => { e.preventDefault(); dz.classList.remove('over'); if (e.dataTransfer.files.length) uploadFiles(Array.from(e.dataTransfer.files)); };
+
+      function openNewFolderModal() {
+        JOVQO.openModal({
+          title: L('新建文件夹', 'New Folder'),
+          bodyHtml: `<div class="form-group"><label class="form-label">${L('文件夹名', 'Folder Name')}</label><input class="input" id="nf-n"></div><div class="flex-row" style="justify-content:flex-end;"><button class="btn btn-gold" id="nf-ok">${L('创建', 'Create')}</button></div>`,
+          onMount(b) {
+            b.querySelector('#nf-ok').onclick = async () => {
+              const name = b.querySelector('#nf-n').value.trim();
+              if (!name) return JOVQO.toast(L('请输入文件夹名', 'Enter a folder name'), 'error');
+              try {
+                const r = await JOVQO.api('/api/cloud/folders', { method: 'POST', body: { name } });
+                state.folders = r.folders; JOVQO.closeModal(); JOVQO.toast(L(`已创建文件夹：${name}`, `Folder created: ${name}`), 'success'); renderSidebar();
+              } catch (err) { JOVQO.toast(`${L('创建失败', 'Create failed')}: ${err.message}`, 'error'); }
+            };
+          }
+        });
+      }
+
+      function openNewDocModal() {
+        const folderId = viewScope.startsWith('folder:') ? viewScope.slice(7) : 'fld_root';
+        JOVQO.openModal({
+          title: L('新建本地文本 / Markdown 文档', 'New Local Text / Markdown Document'),
+          width: 620,
+          bodyHtml: `
+            <div class="form-group"><label class="form-label">${L('文件名', 'Filename')}</label><input class="input" id="nd-n" value="${L('笔记.md', 'notes.md')}"></div>
+            <div class="form-group"><label class="form-label">${L('内容', 'Content')}</label><textarea class="textarea mono" id="nd-b" style="min-height:180px;"></textarea></div>
+            <div class="flex-row" style="justify-content:flex-end;"><button class="btn btn-gold" id="nd-ok">${L('保存到磁盘', 'Save to Disk')}</button></div>
+          `,
+          onMount(b) {
+            b.querySelector('#nd-ok').onclick = async () => {
+              try {
+                await JOVQO.api('/api/cloud/upload', { method: 'POST', body: { name: b.querySelector('#nd-n').value.trim() || 'doc.md', mime: 'text/markdown', folderId, textContent: b.querySelector('#nd-b').value } });
+                JOVQO.closeModal(); JOVQO.toast(L('文档已写入磁盘', 'Document saved to disk'), 'success'); loadState();
+              } catch (err) { JOVQO.toast(`${L('保存失败', 'Save failed')}: ${err.message}`, 'error'); }
+            };
+          }
+        });
+      }
+
+      function openRemoteModal() {
+        const rc = state.remoteConfig || {};
+        JOVQO.openModal({
+          title: L('接入免费额度远程云存储 (R2 / B2 / WebDAV)', 'Connect Free-Tier Remote Storage (R2 / B2 / WebDAV)'),
+          width: 640,
+          bodyHtml: `
+            <div class="glass-subtle" style="padding:10px 12px;font-size:12px;margin-bottom:12px;color:var(--ink-secondary);line-height:1.6;">
+              <div>• <strong>Cloudflare R2</strong>: ${L('官方免费 10 GB/月存储，100万次写入/月，1000万次读取/月，0 出站费（需注册并绑定计费方式）', 'Official free tier: 10 GB/mo storage, 1M Class A writes, 10M Class B reads, \$0 egress (signup required)')}</div>
+              <div>• <strong>Backblaze B2</strong>: ${L('官方免费 10 GB 存储，每日免费下载 3 倍日均存储量（需注册账号与 Key）', 'Official free tier: 10 GB storage, daily download capped at 3x average daily storage (signup required)')}</div>
+              <div>• <strong>WebDAV</strong>: ${L('坚果云免费版 1 GB/月上传 + 3 GB/月下载；自建 Nextcloud/Alist 受自身服务器硬盘与带宽限制（绝非无限）', 'Jianguoyun free: 1 GB/mo upload + 3 GB/mo download; self-hosted Nextcloud/Alist bounded by server disk & bandwidth (never unlimited)')}</div>
+            </div>
+            <div class="form-group"><label class="form-label">${L('远程类型', 'Provider')}</label><select class="select" id="rm-prov"><option value="r2" ${rc.provider==='r2'?'selected':''}>Cloudflare R2 (S3 SigV4)</option><option value="b2" ${rc.provider==='b2'?'selected':''}>Backblaze B2 (S3 SigV4)</option><option value="webdav" ${rc.provider==='webdav'?'selected':''}>${L('标准 WebDAV (坚果云 / Nextcloud / Alist)', 'Standard WebDAV (Jianguoyun / Nextcloud / Alist)')}</option></select></div>
+            <div class="form-group"><label class="form-label">Endpoint URL</label><input class="input mono" id="rm-ep" value="${JOVQO.escapeHtml(rc.endpoint || '')}" placeholder="https://<account>.r2.cloudflarestorage.com"></div>
+            <div class="grid-2">
+              <div class="form-group"><label class="form-label">${L('Bucket（仅 R2/B2）', 'Bucket (R2/B2 only)')}</label><input class="input mono" id="rm-bkt" value="${JOVQO.escapeHtml(rc.bucket || '')}"></div>
+              <div class="form-group"><label class="form-label">Region</label><input class="input mono" id="rm-reg" value="${JOVQO.escapeHtml(rc.region || 'auto')}"></div>
+              <div class="form-group"><label class="form-label">${L('Access Key ID / 用户名', 'Access Key ID / Username')}</label><input class="input mono" id="rm-usr" value="${JOVQO.escapeHtml(rc.username || '')}"></div>
+              <div class="form-group"><label class="form-label">${L('Secret Key / 授权密码', 'Secret Key / Password')}</label><input class="input mono" type="password" id="rm-pwd" placeholder="${L('仅用于实时校验，不上传第三方', 'Used for live check only; never uploaded')}"></div>
+            </div>
+            <div class="flex-row" style="justify-content:flex-end;"><button class="btn btn-gold" id="rm-test">${L('实时验证连接并保存', 'Verify & Save')}</button></div>
+          `,
+          onMount(b) {
+            b.querySelector('#rm-test').onclick = async () => {
+              try {
+                const r = await JOVQO.api('/api/cloud/remote/test', {
+                  method: 'POST',
+                  body: {
+                    provider: b.querySelector('#rm-prov').value,
+                    endpoint: b.querySelector('#rm-ep').value.trim(),
+                    bucket: b.querySelector('#rm-bkt').value.trim(),
+                    region: b.querySelector('#rm-reg').value.trim(),
+                    username: b.querySelector('#rm-usr').value.trim(),
+                    password: b.querySelector('#rm-pwd').value
+                  }
+                });
+                JOVQO.closeModal(); JOVQO.toast(r.message, 'success'); loadState();
+              } catch (e) { JOVQO.toast(e.message, 'error'); }
+            };
+          }
+        });
+      }
+
+      function renderAll() {
+        renderTop();
+        renderBanner();
+        renderToolbar();
+        renderSidebar();
+        renderContent();
+      }
+
+      window.addEventListener('jovqo-lang-change', () => { if (state) renderAll(); });
+      window.addEventListener('jovqo-privacy-change', renderTop);
+      loadState();
+    })();
+  </script>
+</body>
+</html>

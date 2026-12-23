@@ -1,0 +1,649 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>JOVQO 生态客户端套件 — 深松绿+金 · 零遥测零假数据</title>
+  <meta name="description" content="JOVQO 生态系统 6 大客户端（驱动工具、音乐、视频、云盘、邮箱、地图），双语支持，明示免费额度上限，零遥测零假数据。">
+  <link rel="stylesheet" href="/css/jovqo-theme.css">
+  <style>
+    .hub-hero {
+      padding: 26px 30px;
+      margin-bottom: 20px;
+      background:
+        radial-gradient(ellipse 60% 80% at 92% 15%, rgba(212, 175, 55, 0.15), transparent 65%),
+        radial-gradient(ellipse 50% 90% at 8% 95%, rgba(41, 194, 139, 0.13), transparent 65%),
+        var(--glass-bg-elevated);
+    }
+    .hub-title { font-size: 26px; font-weight: 700; color: var(--gold-300); margin-bottom: 8px; }
+    .products-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); gap: 16px; }
+    .prod-card { padding: 18px 20px; display: flex; flex-direction: column; gap: 10px; cursor: pointer; }
+    .app-stage { flex: 1; width: 100%; height: 100%; position: relative; display: none; }
+    .app-stage.active { display: block; }
+    .app-frame { position: absolute; inset: 0; width: 100%; height: 100%; border: none; display: none; }
+    .app-frame.visible { display: block; }
+    .search-box-wrap { position: relative; width: 320px; max-width: 36vw; }
+    .search-dropdown {
+      position: absolute; top: calc(100% + 8px); left: 0; right: 0;
+      background: rgba(8, 26, 20, 0.97); border: 1px solid var(--glass-border-strong);
+      border-radius: 14px; box-shadow: 0 22px 48px rgba(0,0,0,0.65);
+      max-height: 360px; overflow-y: auto; z-index: 120; padding: 8px; display: none;
+    }
+    .search-dropdown.open { display: block; }
+    .search-hit { padding: 9px 12px; border-radius: 9px; cursor: pointer; display: flex; justify-content: space-between; gap: 10px; }
+    .search-hit:hover { background: rgba(212, 175, 55, 0.14); }
+  </style>
+</head>
+<body>
+  <div class="jovqo-shell">
+    <header class="jovqo-topbar">
+      <div class="jovqo-brand" style="cursor:pointer;" id="brand-home">
+        <div id="brand-logo-slot"></div>
+        <div class="jovqo-brand-text">
+          <span class="jovqo-brand-title" id="hub-brand-title"></span>
+          <span class="jovqo-brand-sub" id="hub-brand-sub"></span>
+        </div>
+      </div>
+
+      <div class="search-box-wrap">
+        <input class="input" id="global-search" autocomplete="off">
+        <div class="search-dropdown" id="search-dropdown"></div>
+      </div>
+
+      <div class="flex-row" style="gap:7px;flex-wrap:wrap;">
+        <a class="btn btn-glass btn-sm" id="btn-popout" style="display:none;" target="_blank"></a>
+        <button class="btn btn-glass btn-sm" id="btn-privacy"></button>
+        <button class="btn btn-glass btn-sm" id="btn-ota"></button>
+        <button class="btn btn-glass btn-sm" id="btn-icon-slots"></button>
+        <button class="btn btn-glass btn-sm mono" id="btn-lang-toggle" title="Switch Language / 切换语言"></button>
+        <button class="btn btn-gold btn-sm" id="btn-download-pkg"></button>
+      </div>
+    </header>
+
+    <div class="jovqo-body">
+      <aside class="jovqo-sidebar" id="hub-sidebar"></aside>
+
+      <main class="jovqo-main" id="hub-home-view">
+        <section class="glass-panel hub-hero" id="hub-hero"></section>
+
+        <div class="flex-between" style="margin-bottom:12px;flex-wrap:wrap;gap:8px;">
+          <h2 style="color:var(--gold-300);font-size:17.5px;" id="sec-clients-h2"></h2>
+          <span class="text-muted" style="font-size:12px;" id="sec-clients-hint"></span>
+        </div>
+        <section class="products-grid" id="products-grid"></section>
+
+        <section class="glass-panel" style="padding:20px;margin-top:22px;">
+          <h2 style="color:var(--gold-300);font-size:17px;margin-bottom:12px;" id="sec-quota-h2"></h2>
+          <div class="table-wrap">
+            <table class="jovqo-table">
+              <thead>
+                <tr>
+                  <th id="th-client"></th>
+                  <th id="th-source"></th>
+                  <th id="th-auth"></th>
+                  <th id="th-limit"></th>
+                  <th id="th-degrade"></th>
+                </tr>
+              </thead>
+              <tbody id="quota-table-body"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <footer class="glass-subtle flex-between" style="margin-top:22px;padding:13px 18px;flex-wrap:wrap;gap:10px;font-size:12px;color:var(--ink-muted);">
+          <div id="footer-left"></div>
+          <div class="mono" id="footer-right"></div>
+        </footer>
+      </main>
+
+      <div class="app-stage" id="app-stage"></div>
+    </div>
+  </div>
+
+  <script src="/js/jovqo-i18n.js"></script>
+  <script src="/js/jovqo-core.js"></script>
+  <script>
+    (function () {
+      'use strict';
+
+      const L = (zh, en) => (JOVQO.lang() === 'en' ? en : zh);
+      let summary = null;
+      let activeProductId = null;
+      const mountedFrames = new Map();
+
+      function badgeText(id) {
+        if (!summary || !summary.stats) return L('就绪', 'Ready');
+        const st = summary.stats;
+        if (id === 'driver') return L(`${st.deviceCount} 设备`, `${st.deviceCount} dev`);
+        if (id === 'music') {
+          const n = parseInt(summary.badges.music, 10) || 0;
+          return L(`${n} 曲目`, `${n} trk`);
+        }
+        if (id === 'video') {
+          const n = parseInt(summary.badges.video, 10) || 0;
+          return L(`${n} 影片`, `${n} vid`);
+        }
+        if (id === 'cloud') {
+          const n = parseInt(summary.badges.cloud, 10) || 0;
+          return L(`${n} 文件`, `${n} files`);
+        }
+        if (id === 'mail') {
+          if (st.unreadMail > 0) return L(`${st.unreadMail} 未读`, `${st.unreadMail} unread`);
+          const n = parseInt(summary.badges.mail, 10) || 0;
+          return L(`${n} 封`, `${n} msg`);
+        }
+        if (id === 'maps') {
+          const n = parseInt(summary.badges.maps, 10) || 0;
+          return L(`${n} 收藏`, `${n} pins`);
+        }
+        return L('就绪', 'Ready');
+      }
+
+      async function loadSummary() {
+        await JOVQO.loadIconManifest();
+        summary = await JOVQO.api('/api/ecosystem/summary');
+        renderChrome();
+        renderSidebar();
+        renderHub();
+      }
+
+      function renderChrome() {
+        document.title = L('JOVQO 生态客户端套件 — 深松绿+金 · 零遥测零假数据', 'JOVQO Ecosystem Suite —  Pine & Gold · Zero Telemetry');
+        document.getElementById('brand-logo-slot').innerHTML = JOVQO.renderIconSlot('logo', 'JVQ', 36);
+        document.getElementById('hub-brand-title').textContent = JOVQO.t('hubTitle');
+        document.getElementById('hub-brand-sub').textContent = JOVQO.t('hubSub');
+        document.getElementById('global-search').placeholder = JOVQO.t('searchPlaceholder');
+        document.getElementById('btn-popout').textContent = JOVQO.t('popoutBtn');
+        document.getElementById('btn-privacy').textContent = JOVQO.t('privacyBtn');
+        document.getElementById('btn-ota').textContent = JOVQO.t('otaBtn');
+        document.getElementById('btn-icon-slots').textContent = JOVQO.t('iconSlotsBtn');
+        document.getElementById('btn-lang-toggle').textContent = JOVQO.t('langSwitch');
+        document.getElementById('btn-download-pkg').textContent = JOVQO.t('downloadBtn');
+      }
+
+      function renderSidebar() {
+        const sb = document.getElementById('hub-sidebar');
+        sb.innerHTML = `
+          <button class="nav-item ${activeProductId === null ? 'active' : ''}" data-launch="home">
+            <span class="mono" style="font-size:11px;color:var(--gold-400);">[HUB]</span>
+            <span>${JOVQO.escapeHtml(JOVQO.t('sidebarOverview'))}</span>
+          </button>
+          <div class="nav-section-label">${JOVQO.escapeHtml(JOVQO.t('sidebarSection'))}</div>
+          ${JOVQO.PRODUCTS.map((p) => {
+            const running = mountedFrames.has(p.id);
+            const shortName = JOVQO.pick(p.name).replace(/^JOVQO\s+/, '');
+            return `
+              <button class="nav-item ${activeProductId === p.id ? 'active' : ''}" data-launch="${p.id}">
+                ${JOVQO.renderIconSlot(p.id, p.code, 26)}
+                <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${JOVQO.escapeHtml(shortName)}</span>
+                <span class="nav-badge" style="${running ? 'background:var(--jade-bg);color:var(--jade-400);' : ''}">${JOVQO.escapeHtml(badgeText(p.id))}</span>
+              </button>
+            `;
+          }).join('')}
+          <div style="margin-top:auto;padding:12px 10px;border-top:1px solid var(--glass-border-soft);font-size:11.5px;color:var(--ink-muted);">
+            <div style="color:var(--gold-300);font-weight:600;">${JOVQO.escapeHtml(JOVQO.t('sidebarAuthor'))}</div>
+            <div style="margin-top:3px;">${JOVQO.escapeHtml(JOVQO.t('sidebarIcons'))}${summary ? summary.iconsUploadedCount : 0} / 7 ${JOVQO.escapeHtml(JOVQO.t('sidebarSlotsUnit'))}</div>
+          </div>
+        `;
+        sb.querySelectorAll('[data-launch]').forEach((b) => {
+          b.onclick = () => {
+            if (b.dataset.launch === 'home') showHubHome();
+            else launchProduct(b.dataset.launch);
+          };
+        });
+      }
+
+      function renderHub() {
+        if (!summary) return;
+        const h = summary.host;
+        const d = summary.realDisk;
+        const off = Boolean(JOVQO.privacyState && JOVQO.privacyState.offlineMode);
+
+        document.getElementById('hub-hero').innerHTML = `
+          <div class="flex-between" style="flex-wrap:wrap;gap:18px;align-items:flex-end;">
+            <div style="max-width:740px;">
+              <div class="mono text-gold" style="font-size:11.5px;letter-spacing:0.12em;margin-bottom:6px;">${JOVQO.escapeHtml(JOVQO.t('heroTag'))}</div>
+              <h1 class="hub-title">${JOVQO.escapeHtml(JOVQO.t('heroH1'))}</h1>
+              <p class="text-muted" style="margin:0 0 14px;font-size:13.5px;">${JOVQO.escapeHtml(JOVQO.t('heroDesc'))}</p>
+              <div class="flex-row" style="flex-wrap:wrap;gap:8px;">
+                <span class="badge badge-jade">${JOVQO.escapeHtml(off ? JOVQO.t('offlineModeActive') : JOVQO.t('heroBadge1'))}</span>
+                <span class="badge badge-gold">${JOVQO.escapeHtml(JOVQO.t('heroBadge2'))}</span>
+                <span class="badge badge-muted">${JOVQO.escapeHtml(JOVQO.t('heroBadge3'))}</span>
+              </div>
+            </div>
+            <div class="glass-subtle" style="padding:13px 16px;min-width:255px;">
+              <div class="kpi-label">${JOVQO.escapeHtml(JOVQO.t('hostCardTitle'))}</div>
+              <div class="mono text-jade" style="font-size:13px;font-weight:600;margin-top:4px;">${JOVQO.escapeHtml(h.hostname)} · ${h.cpuCores} ${L('核', 'cores')} · ${L('内存', 'RAM')} ${h.memUsedPct}%</div>
+              <div class="mono text-muted" style="font-size:11.5px;margin-top:4px;">${L('真实磁盘可用', 'Real Free Disk')} ${JOVQO.formatBytes(d.free)} / ${JOVQO.formatBytes(d.total)}</div>
+            </div>
+          </div>
+        `;
+
+        document.getElementById('sec-clients-h2').textContent = JOVQO.t('sixClientsH2');
+        document.getElementById('sec-clients-hint').textContent = JOVQO.t('sixClientsHint');
+        document.getElementById('sec-quota-h2').textContent = JOVQO.t('quotaTableH2');
+        document.getElementById('th-client').textContent = JOVQO.t('colClient');
+        document.getElementById('th-source').textContent = JOVQO.t('colSource');
+        document.getElementById('th-auth').textContent = JOVQO.t('colAuth');
+        document.getElementById('th-limit').textContent = JOVQO.t('colLimit');
+        document.getElementById('th-degrade').textContent = JOVQO.t('colDegrade');
+        document.getElementById('footer-left').textContent = JOVQO.t('footerLeft');
+        document.getElementById('footer-right').textContent = JOVQO.t('footerRight');
+
+        document.getElementById('products-grid').innerHTML = JOVQO.PRODUCTS.map((p) => `
+          <article class="glass-card interactive prod-card" data-open="${p.id}">
+            <div class="flex-between">
+              <div class="flex-row" style="gap:12px;">
+                ${JOVQO.renderIconSlot(p.id, p.code, 42)}
+                <div>
+                  <h3 style="font-size:15.5px;color:var(--gold-300);">${JOVQO.escapeHtml(JOVQO.pick(p.name))}</h3>
+                  <span class="text-muted" style="font-size:11.5px;">${JOVQO.escapeHtml(JOVQO.pick(p.cn))}</span>
+                </div>
+              </div>
+              <span class="badge badge-jade">${JOVQO.escapeHtml(badgeText(p.id))}</span>
+            </div>
+            <p class="text-muted" style="font-size:12.5px;margin:0;">${JOVQO.escapeHtml(JOVQO.pick(p.desc))}</p>
+            <div class="glass-subtle" style="padding:8px 10px;font-size:11.5px;color:var(--ink-secondary);">
+              <div><strong class="text-gold">${L('免费/开放源：', 'Free / Open Sources: ')}</strong>${JOVQO.escapeHtml(JOVQO.pick(p.dataSource))}</div>
+              <div style="margin-top:3px;"><strong class="text-jade">${L('官方上限：', 'Official Limits: ')}</strong>${JOVQO.escapeHtml(JOVQO.pick(p.freeQuota))}</div>
+            </div>
+            <div class="flex-between" style="padding-top:6px;">
+              <span class="text-gold" style="font-size:12.5px;font-weight:600;">${JOVQO.escapeHtml(JOVQO.t('openClient'))}</span>
+              <div class="flex-row" style="gap:4px;">
+                <button class="btn btn-ghost btn-sm" data-quota-btn="${p.id}" onclick="event.stopPropagation();">${JOVQO.escapeHtml(JOVQO.t('viewQuotasBtn'))}</button>
+                <a class="btn btn-ghost btn-sm" href="${p.path}" target="_blank" onclick="event.stopPropagation();">${JOVQO.escapeHtml(JOVQO.t('popoutBtn'))}</a>
+              </div>
+            </div>
+          </article>
+        `).join('');
+
+        document.querySelectorAll('[data-open]').forEach((card) => { card.onclick = () => launchProduct(card.dataset.open); });
+        document.querySelectorAll('[data-quota-btn]').forEach((btn) => { btn.onclick = (e) => { e.stopPropagation(); JOVQO.openQuotaModal(btn.dataset.quotaBtn); }; });
+
+        // Render full 5-column official quota & degradation matrix from JOVQO_I18N.QUOTA_CATALOG
+        const rows = [];
+        for (const prod of JOVQO.PRODUCTS) {
+          const list = window.JOVQO_I18N.QUOTA_CATALOG[prod.id] || [];
+          for (const item of list) {
+            rows.push({ prodName: JOVQO.pick(prod.name), item });
+          }
+        }
+        document.getElementById('quota-table-body').innerHTML = rows.map(({ prodName, item }) => `
+          <tr>
+            <td><strong class="text-gold">${JOVQO.escapeHtml(prodName)}</strong></td>
+            <td>
+              <div style="font-weight:600;">${JOVQO.escapeHtml(JOVQO.pick(item.name))}</div>
+              <div class="text-muted" style="font-size:11.5px;">${JOVQO.escapeHtml(JOVQO.pick(item.source))} · ${JOVQO.escapeHtml(JOVQO.pick(item.license))}</div>
+            </td>
+            <td><span class="badge badge-muted">${JOVQO.escapeHtml(JOVQO.pick(item.auth))}</span></td>
+            <td style="font-size:12px;">${JOVQO.escapeHtml(JOVQO.pick(item.limit))}</td>
+            <td style="font-size:12px;color:var(--ink-secondary);">${JOVQO.escapeHtml(JOVQO.pick(item.degradation))}</td>
+          </tr>
+        `).join('');
+      }
+
+      function showHubHome() {
+        activeProductId = null;
+        document.getElementById('hub-home-view').style.display = 'block';
+        document.getElementById('app-stage').classList.remove('active');
+        document.getElementById('btn-popout').style.display = 'none';
+        loadSummary();
+      }
+
+      function launchProduct(id) {
+        const prod = JOVQO.PRODUCTS.find((p) => p.id === id);
+        if (!prod) return;
+        activeProductId = id;
+        document.getElementById('hub-home-view').style.display = 'none';
+        const stage = document.getElementById('app-stage');
+        stage.classList.add('active');
+        for (const [k, fr] of mountedFrames.entries()) fr.classList.toggle('visible', k === id);
+        if (!mountedFrames.has(id)) {
+          const fr = document.createElement('iframe');
+          fr.className = 'app-frame visible';
+          fr.src = prod.path;
+          fr.title = JOVQO.pick(prod.name);
+          stage.appendChild(fr);
+          mountedFrames.set(id, fr);
+        }
+        const pop = document.getElementById('btn-popout');
+        pop.style.display = 'inline-flex';
+        pop.href = prod.path;
+        renderSidebar();
+      }
+
+      document.getElementById('btn-privacy').onclick = () => JOVQO.openPrivacyModal();
+      // ---- OTA update: check -> version + notes -> explicit confirm ->
+      //      progress (stage steps, %, size, speed, ETA, cancel) -> done.
+      //      Progress is polled from /api/ota/progress; closing the modal
+      //      does not stop the download (background), and clicking the OTA
+      //      button again reopens the live progress view. ----
+      const OTA_STAGES = [
+        ['checking', '检查更新', 'Check'],
+        ['downloading', '下载', 'Download'],
+        ['verifying', '校验', 'Verify'],
+        ['backing-up', '备份', 'Backup'],
+        ['installing', '安装', 'Install'],
+        ['done', '完成', 'Done']
+      ];
+      const otaFmtBytes = (n) => {
+        if (n == null || !isFinite(n)) return '—';
+        if (n < 1024) return n + ' B';
+        if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+        if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(2) + ' MB';
+        return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+      };
+      const otaFmtEta = (sec) => {
+        if (sec == null || !isFinite(sec)) return '—';
+        sec = Math.max(0, Math.round(sec));
+        if (sec < 60) return sec + 's';
+        return Math.floor(sec / 60) + 'm ' + String(sec % 60).padStart(2, '0') + 's';
+      };
+
+      function showOtaProgressModal(version, applyPromise) {
+        let pollTimer = null;
+        let finished = false;
+        JOVQO.openModal({
+          title: L('正在更新', 'Updating') + (version ? ' v' + version : ''),
+          width: 620,
+          bodyHtml: `
+            <style>@keyframes jovqo-ota-slide{0%{transform:translateX(-110%)}100%{transform:translateX(320%)}}
+            .jovqo-ota-indeterminate{animation:jovqo-ota-slide 1.2s ease-in-out infinite;}</style>
+            <div id="ota-steps" style="display:flex;gap:4px;flex-wrap:wrap;font-size:11.5px;margin-bottom:12px;">
+              ${OTA_STAGES.map(([id, zh, en]) => `<span data-stage="${id}" style="padding:3px 9px;border-radius:999px;background:rgba(127,127,127,0.14);">${L(zh, en)}</span>`).join('<span style="align-self:center;opacity:0.6;">›</span>')}
+            </div>
+            <div style="display:flex;align-items:baseline;gap:12px;">
+              <span id="ota-percent" style="font-size:36px;font-weight:800;line-height:1;">0%</span>
+              <span id="ota-stage-label" class="text-muted" style="font-size:13px;"></span>
+            </div>
+            <div style="height:10px;border-radius:999px;background:rgba(127,127,127,0.18);overflow:hidden;margin:12px 0 8px;">
+              <div id="ota-bar" style="height:100%;width:0%;border-radius:999px;background:linear-gradient(90deg,#3b82f6,#8b5cf6);transition:width 0.25s ease;"></div>
+            </div>
+            <div id="ota-meta" class="text-muted" style="font-size:12.5px;min-height:18px;"></div>
+            <div id="ota-message" style="font-size:12.5px;margin-top:4px;min-height:18px;"></div>
+            <div class="flex-row" style="gap:10px;align-items:center;margin-top:12px;">
+              <button class="btn btn-glass btn-sm" id="ota-abort">${L('取消', 'Cancel')}</button>
+              <button class="btn btn-gold btn-sm" id="ota-close" style="display:none;">${L('关闭', 'Close')}</button>
+              <span class="text-muted" style="font-size:11.5px;">${L('关闭窗口不会中断下载，后台继续', 'Closing this window does not stop the download')}</span>
+            </div>`,
+          onMount(b) {
+            const render = (prog) => {
+              if (!b.isConnected) return;
+              const idx = OTA_STAGES.findIndex(([id]) => id === prog.stage);
+              b.querySelectorAll('#ota-steps [data-stage]').forEach((el, i) => {
+                const id = el.getAttribute('data-stage');
+                // Source-mode staged finish: backup/install never ran, mark
+                // them skipped instead of pretending they completed.
+                const skipped = prog.stage === 'done' && prog.staged === true
+                  && (id === 'backing-up' || id === 'installing');
+                const active = i === idx;
+                const complete = idx >= 0 && i < idx && !skipped;
+                el.style.background = active
+                  ? 'linear-gradient(90deg,#3b82f6,#8b5cf6)'
+                  : complete ? 'rgba(99,102,241,0.35)' : 'rgba(127,127,127,0.14)';
+                el.style.color = active ? '#fff' : '';
+                el.style.fontWeight = active ? '700' : '400';
+                el.style.opacity = skipped ? '0.45' : '1';
+                el.style.textDecoration = skipped ? 'line-through' : 'none';
+                if (skipped) el.title = L('源码运行已暂存，未自动替换', 'Staged (source mode), not replaced automatically');
+              });
+              const pctEl = b.querySelector('#ota-percent');
+              const bar = b.querySelector('#ota-bar');
+              if (prog.stage === 'downloading' && prog.percent == null) {
+                pctEl.textContent = '…';
+                bar.classList.add('jovqo-ota-indeterminate');
+                bar.style.width = '32%';
+              } else {
+                const pct = Math.max(0, Math.min(100, prog.percent || 0));
+                pctEl.textContent = Math.floor(pct) + '%';
+                bar.classList.remove('jovqo-ota-indeterminate');
+                bar.style.width = pct + '%';
+              }
+              if (prog.stage === 'failed' || prog.stage === 'cancelled') {
+                bar.style.background = 'linear-gradient(90deg,#ef4444,#f97316)';
+              }
+              const stageRow = OTA_STAGES[idx];
+              b.querySelector('#ota-stage-label').textContent = stageRow
+                ? L(stageRow[1], stageRow[2]) + (prog.version ? ' · v' + prog.version : '')
+                : (prog.stage === 'cancelled' ? L('已取消', 'Cancelled')
+                  : prog.stage === 'failed' ? L('更新失败', 'Update failed') : '');
+              const meta = [];
+              if (prog.downloaded != null) {
+                meta.push(otaFmtBytes(prog.downloaded) + ' / ' + otaFmtBytes(prog.total));
+              }
+              if (prog.stage === 'downloading' && prog.speed != null) {
+                meta.push((prog.speed / 1024 / 1024).toFixed(2) + ' MB/s');
+                meta.push(L('剩余 ', 'left ') + otaFmtEta(prog.eta));
+              }
+              b.querySelector('#ota-meta').textContent = meta.join(' · ');
+              const msg = JOVQO.lang() === 'en' ? prog.messageEn : prog.messageZh;
+              if (msg) b.querySelector('#ota-message').textContent = msg;
+            };
+            const finish = (prog, toastMsg, toastType) => {
+              if (finished) return;
+              finished = true;
+              if (pollTimer) clearInterval(pollTimer);
+              if (prog) render(prog);
+              const abortBtn = b.querySelector('#ota-abort');
+              const closeBtn = b.querySelector('#ota-close');
+              if (abortBtn) abortBtn.style.display = 'none';
+              if (closeBtn) {
+                closeBtn.style.display = '';
+                closeBtn.onclick = () => JOVQO.closeModal();
+              }
+              if (toastMsg) JOVQO.toast(toastMsg, toastType || 'success');
+            };
+            const poll = async () => {
+              try {
+                const r = await JOVQO.api('/api/ota/progress');
+                const prog = r.progress || {};
+                render(prog);
+                if (!applyPromise && !prog.running
+                    && ['done', 'failed', 'cancelled'].includes(prog.stage)) {
+                  finish(prog, null);
+                }
+              } catch (_) { /* server restarting after update: keep last view */ }
+            };
+            poll();
+            pollTimer = setInterval(poll, 300);
+            // Stop polling if the modal is closed (download keeps running
+            // server-side; reopening via the OTA button resumes the view).
+            const watchClose = setInterval(() => {
+              if (!b.isConnected) {
+                clearInterval(watchClose);
+                if (pollTimer) clearInterval(pollTimer);
+              }
+            }, 500);
+            b.querySelector('#ota-abort').onclick = async (ev) => {
+              ev.target.disabled = true;
+              ev.target.textContent = L('正在取消…', 'Cancelling…');
+              try { await JOVQO.api('/api/ota/cancel', { method: 'POST', body: {} }); }
+              catch (_) { /* apply result decides */ }
+            };
+            if (applyPromise) {
+              applyPromise.then(async (applied) => {
+                let prog = null;
+                try { prog = (await JOVQO.api('/api/ota/progress')).progress; } catch (_) {}
+                if (applied && applied.ok) {
+                  finish(prog || { stage: 'done', percent: 100, version: applied.version },
+                    (JOVQO.lang() === 'en' ? applied.messageEn : applied.messageZh)
+                    || L('校验通过，正在重启并更新…', 'Verified. Restarting to update…'), 'success');
+                } else if (applied && applied.cancelled) {
+                  finish(prog || { stage: 'cancelled' },
+                    L('已取消下载，未做任何更改', 'Download cancelled; nothing was changed'), 'info');
+                } else {
+                  finish(prog || { stage: 'failed' },
+                    (JOVQO.lang() === 'en' ? applied.messageEn : applied.messageZh)
+                    || L('更新失败，未做任何更改', 'Update failed; nothing was changed'), 'error');
+                }
+              }).catch(async (err) => {
+                let prog = null;
+                try { prog = (await JOVQO.api('/api/ota/progress')).progress; } catch (_) {}
+                finish(prog || { stage: 'failed' }, err.message, 'error');
+              });
+            }
+          }
+        });
+      }
+
+      document.getElementById('btn-ota').onclick = async () => {
+        const btn = document.getElementById('btn-ota');
+        // A download already running in the background: reopen its progress.
+        try {
+          const r = await JOVQO.api('/api/ota/progress');
+          if (r.progress && r.progress.running) {
+            showOtaProgressModal(r.progress.version, null);
+            return;
+          }
+        } catch (_) { /* fall through to check */ }
+        btn.disabled = true;
+        let res;
+        try { res = await JOVQO.api('/api/ota/check'); }
+        catch (err) { btn.disabled = false; JOVQO.toast(err.message, 'error'); return; }
+        btn.disabled = false;
+        if (res.status === 'latest') { JOVQO.toast(L('已是最新版本', 'You are on the latest version') + ' (v' + (res.latestVersion || res.currentVersion) + ')', 'success'); return; }
+        if (res.status === 'no_release') { JOVQO.toast(L('暂无已发布的版本', 'No published release yet')); return; }
+        if (res.status !== 'update' || !res.update) {
+          JOVQO.toast((JOVQO.lang() === 'en' ? res.messageEn : res.message) || L('检查更新失败', 'Update check failed'), 'error');
+          return;
+        }
+        const u = res.update;
+        JOVQO.openModal({
+          title: L('发现新版本', 'New version available') + ' v' + u.version,
+          width: 620,
+          bodyHtml: `
+            <div class="text-muted" style="font-size:12.5px;margin-bottom:8px;">${L('当前版本', 'Current version')} v${JOVQO.escapeHtml(res.currentVersion)} → v${JOVQO.escapeHtml(u.version)}${u.size ? ' · ' + otaFmtBytes(u.size) : ''}</div>
+            <div style="font-weight:600;margin-bottom:6px;">${L('更新日志', 'Release notes')}</div>
+            <pre style="white-space:pre-wrap;word-break:break-word;max-height:240px;overflow:auto;background:rgba(127,127,127,0.12);border-radius:10px;padding:10px 12px;font-size:12.5px;">${JOVQO.escapeHtml(u.notes || '')}</pre>
+            <p class="text-muted" style="font-size:12px;">${L('更新包会先校验 SHA-256，校验通过才会替换当前版本；旧版本会备份，失败自动回滚。', 'The package is SHA-256 verified before anything is replaced; the current version is backed up and restored automatically on failure.')}</p>
+            <div class="flex-row" style="gap:8px;justify-content:flex-end;">
+              <button class="btn btn-glass btn-sm" id="ota-cancel">${L('取消', 'Cancel')}</button>
+              <button class="btn btn-gold btn-sm" id="ota-confirm">${L('下载并更新', 'Download & Update')}</button>
+            </div>`,
+          onMount(b) {
+            b.querySelector('#ota-cancel').onclick = () => JOVQO.closeModal();
+            b.querySelector('#ota-confirm').onclick = () => {
+              const applyPromise = JOVQO.api('/api/ota/apply', { method: 'POST', body: { confirm: true, version: u.version } });
+              showOtaProgressModal(u.version, applyPromise);
+            };
+          }
+        });
+      };
+
+      document.getElementById('btn-lang-toggle').onclick = () => JOVQO.setLang(JOVQO.lang() === 'en' ? 'zh-CN' : 'en');
+
+      document.getElementById('btn-icon-slots').onclick = () => {
+        const slots = [
+          { id: 'logo', code: 'JVQ', label: L('JOVQO 母品牌主图标', 'JOVQO Brand Primary Logo') },
+          ...JOVQO.PRODUCTS.map((p) => ({ id: p.id, code: p.code, label: JOVQO.pick(p.name) }))
+        ];
+        JOVQO.openModal({
+          title: L('图标槽位管理（待 JOVQO发图定稿 · 未自行定稿）', 'Icon Slot Manager (Placeholders Pending JOVQO Artwork)'),
+          width: 640,
+          bodyHtml: `
+            <p class="text-muted" style="font-size:12.5px;margin-top:0;">
+              ${L('所有图标目前保持中性「待发图」占位槽位。发图后可直接在此上传，或放入 public/assets/icons/ 自动生效。', 'All icons remain neutral placeholders. Upload official artwork here or drop files into public/assets/icons/ to replace globally.')}
+            </p>
+            <div class="flex-col" style="gap:8px;">
+              ${slots.map((s) => `
+                <div class="glass-subtle flex-between" style="padding:10px 12px;">
+                  <div class="flex-row" style="gap:12px;">
+                    ${JOVQO.renderIconSlot(s.id, s.code, 38)}
+                    <div>
+                      <strong>${JOVQO.escapeHtml(s.label)}</strong>
+                      <div class="mono text-muted" style="font-size:11px;">public/assets/icons/${s.id}.png (.svg / .webp)</div>
+                    </div>
+                  </div>
+                  <div class="flex-row">
+                    <label class="btn btn-gold btn-sm" style="cursor:pointer;">${L('上传定稿图', 'Upload Icon')}<input type="file" accept=".png,.svg,.webp,.jpg" data-slot-up="${s.id}" style="display:none;"></label>
+                    ${JOVQO.iconManifest[s.id] ? `<button class="btn btn-danger btn-sm" data-slot-del="${s.id}">${L('还原占位', 'Reset')}</button>` : ''}
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          `,
+          onMount(b) {
+            b.querySelectorAll('[data-slot-up]').forEach((inp) => {
+              inp.onchange = (e) => {
+                const file = e.target.files[0];
+                if (!file) return;
+                const r = new FileReader();
+                r.onload = async () => {
+                  try {
+                    await JOVQO.api('/api/icons/upload', { method: 'POST', body: { slot: inp.dataset.slotUp, filename: file.name, dataBase64: String(r.result).split(',')[1] } });
+                    JOVQO.toast(L('图标槽位已更新', 'Icon slot updated'), 'success');
+                    JOVQO.closeModal();
+                    mountedFrames.clear();
+                    document.getElementById('app-stage').innerHTML = '';
+                    loadSummary();
+                  } catch (err) { JOVQO.toast(err.message, 'error'); }
+                };
+                r.readAsDataURL(file);
+              };
+            });
+            b.querySelectorAll('[data-slot-del]').forEach((btn) => {
+              btn.onclick = async () => {
+                await JOVQO.api(`/api/icons/${btn.dataset.slotDel}`, { method: 'DELETE' });
+                JOVQO.toast(L('已还原占位槽位', 'Placeholder restored'));
+                JOVQO.closeModal();
+                loadSummary();
+              };
+            });
+          }
+        });
+      };
+
+      document.getElementById('btn-download-pkg').onclick = () => {
+        JOVQO.openModal({
+          title: L('JOVQO 独立免安装 EXE 与完整运行包 / 源码', 'JOVQO Standalone EXE, Runnable Bundle & Source'),
+          width: 620,
+          bodyHtml: `
+            <p class="text-muted" style="font-size:12.5px;margin-top:0;">${L('Windows 用户下载 .exe 后直接双击即可启动并自动打开浏览器，无需安装 Node.js。', 'Windows users can double-click the standalone .exe directly — no Node.js installation or manual commands required.')}</p>
+            <div class="flex-col" style="gap:10px;">
+              <a class="glass-card interactive flex-between" style="padding:13px 15px;border-color:rgba(212,175,55,0.45);" href="/dist/JOVQO-Ecosystem-v1.0.1-win64.exe" download>
+                <div><strong class="text-gold">JOVQO-Ecosystem-v1.0.1-win64.exe</strong><div class="text-muted" style="font-size:12px;">${L('Windows x64 独立双击执行档（免 Node · 含真实 pnputil 驱动安装与 IMAP 收信）', 'Windows x64 standalone double-click executable (no Node · real pnputil & IMAP)')}</div></div>
+                <span class="btn btn-gold btn-sm">${L('下载 EXE', 'Download')}</span>
+              </a>
+              <a class="glass-card interactive flex-between" style="padding:13px 15px;" href="/dist/JOVQO-Ecosystem-v1.0.1-runnable.zip" download>
+                <div><strong class="text-gold">JOVQO-Ecosystem-v1.0.1-runnable.zip</strong><div class="text-muted" style="font-size:12px;">${L('完整可运行包（含 win64.exe + Linux 原生档 + Node 后端）', 'Complete runnable bundle (win64.exe + Linux binary + Node backend)')}</div></div>
+                <span class="btn btn-glass btn-sm">${L('下载 ZIP', 'Download')}</span>
+              </a>
+              <a class="glass-card interactive flex-between" style="padding:13px 15px;" href="/dist/JOVQO-Ecosystem-v1.0.1-source.zip" download>
+                <div><strong class="text-jade">JOVQO-Ecosystem-v1.0.1-source.zip</strong><div class="text-muted" style="font-size:12px;">${L('纯净全量源码包（Go 原生 EXE 源码 + Node 后端 + 6 客户端前端）', 'Clean full source archive (Go native exe + Node backend + 6 clients)')}</div></div>
+                <span class="btn btn-jade btn-sm">${L('下载源码', 'Source')}</span>
+              </a>
+            </div>
+          `
+        });
+      };
+
+      const sInp = document.getElementById('global-search');
+      const sDrop = document.getElementById('search-dropdown');
+      let sTimer = null;
+      sInp.addEventListener('input', () => {
+        clearTimeout(sTimer);
+        const q = sInp.value.trim();
+        if (!q) { sDrop.classList.remove('open'); return; }
+        sTimer = setTimeout(async () => {
+          const r = await JOVQO.api(`/api/ecosystem/search?q=${encodeURIComponent(q)}`);
+          sDrop.innerHTML = r.results.length
+            ? r.results.map((h) => `<div class="search-hit" data-hp="${h.product}"><div><strong class="text-gold" style="font-size:13px;">${JOVQO.escapeHtml(h.title)}</strong><div class="text-muted" style="font-size:11px;">${JOVQO.escapeHtml(h.sub)}</div></div><span class="badge badge-muted">${JOVQO.escapeHtml(h.productName)}</span></div>`).join('')
+            : `<div class="text-muted" style="padding:12px;text-align:center;">${JOVQO.escapeHtml(JOVQO.t('noMatchSearch'))}</div>`;
+          sDrop.querySelectorAll('[data-hp]').forEach((el) => {
+            el.onclick = () => { sDrop.classList.remove('open'); sInp.value = ''; launchProduct(el.dataset.hp); };
+          });
+          sDrop.classList.add('open');
+        }, 160);
+      });
+      document.addEventListener('click', (e) => { if (!e.target.closest('.search-box-wrap')) sDrop.classList.remove('open'); });
+      window.addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); sInp.focus(); } });
+      document.getElementById('brand-home').onclick = showHubHome;
+
+      window.addEventListener('jovqo-lang-change', () => { renderChrome(); renderSidebar(); renderHub(); });
+      window.addEventListener('jovqo-privacy-change', () => { renderHub(); });
+
+      loadSummary();
+    })();
+  </script>
+</body>
+</html>

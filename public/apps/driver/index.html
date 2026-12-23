@@ -1,0 +1,443 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>JOVQO 驱动工具 / JOVQO Driver Tool</title>
+  <meta name="description" content="JOVQO Driver Tool: real OS hardware probe and native driver installation with post-install verification.">
+  <link rel="stylesheet" href="/css/jovqo-theme.css">
+  <style>
+    .term-box {
+      background: rgba(3, 11, 8, 0.92);
+      border: 1px solid var(--glass-border-soft);
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--ink-secondary);
+      white-space: pre-wrap;
+      word-break: break-all;
+      max-height: 240px;
+      overflow-y: auto;
+    }
+  </style>
+</head>
+<body>
+  <div class="jovqo-shell">
+    <header class="jovqo-topbar" id="topbar"></header>
+    <main class="jovqo-main">
+      <div class="quota-banner" id="drv-banner"></div>
+      <div class="grid-4" style="margin-bottom:18px;" id="drv-kpis"></div>
+      <div class="tab-bar" id="drv-tabs"></div>
+      <div id="drv-content"></div>
+    </main>
+  </div>
+
+  <script src="/js/jovqo-i18n.js"></script>
+  <script src="/js/jovqo-core.js"></script>
+  <script>
+    (function () {
+      'use strict';
+
+      const L = (zh, en) => (JOVQO.lang() === 'en' ? en : zh);
+      let state = null;
+      let activeTab = 'install';
+      let catFilter = 'all';
+      let lastInstallResult = null;
+      let selectedUploadFile = null;
+      const cpuHist = [];
+      const memHist = [];
+
+      function renderTop() {
+        document.title = L('JOVQO 驱动工具 — 真实硬件探测与原生安装验证', 'JOVQO Driver Tool — Real Hardware Probe & Native Install');
+        JOVQO.renderTopbar(document.getElementById('topbar'), {
+          productId: 'driver',
+          title: { 'zh-CN': 'JOVQO 驱动工具', en: 'JOVQO Driver Tool' },
+          subtitle: { 'zh-CN': '真实 OS 原生驱动安装验证 · 硬件与内核探测 · 零模拟', en: 'Native OS Driver Install & Verification · Real Hardware Probe' }
+        });
+      }
+
+      async function loadState(rescan = false) {
+        state = await JOVQO.api(rescan ? '/api/driver/scan' : '/api/driver/state', { method: rescan ? 'POST' : 'GET' });
+        cpuHist.push(state.host.cpuUsagePct);
+        memHist.push(state.host.memUsedPct);
+        if (cpuHist.length > 40) cpuHist.shift();
+        if (memHist.length > 40) memHist.shift();
+        renderAll();
+      }
+
+      function renderAll() {
+        if (!state) return;
+        renderTop();
+        const h = state.host;
+        const cap = state.installerCapabilities || {};
+
+        document.getElementById('drv-banner').innerHTML = `
+          <div style="flex:1;min-width:260px;">
+            <strong>${L('原生驱动安装与权限边界（免 Key · 无第三方限额 · 受宿主机磁盘与 OS 管理员权限限制，非无限）', 'Native OS Driver Mechanisms & Scope (No Key · Bounded by Host Disk & OS Privileges, Not Unlimited)')}</strong>
+            <div class="text-muted" style="margin-top:4px;font-size:12px;">
+              ${L('主机', 'Host')}: ${JOVQO.escapeHtml(h.hostname)} (${JOVQO.escapeHtml(h.platform)}/${JOVQO.escapeHtml(h.arch)}) · ${L('内核', 'Kernel')}: ${JOVQO.escapeHtml(h.kernel)} · ${L('权限', 'Privileges')}: ${cap.elevated ? L('已具备系统安装权限', 'Elevated / Install Ready') : L('一般权限（写入受限时如实返回 OS 错误，降级为只读探测与快照）', 'Standard user (returns raw OS error on denied writes; degrades to read-only probe)')}
+            </div>
+          </div>
+          <div class="flex-row">
+            <button class="btn btn-glass btn-sm" id="btn-rescan">${L('↻ 重新真实探测', '↻ Rescan Host')}</button>
+            <button class="btn btn-gold btn-sm" id="btn-export-report">${L('⬇ 导出真实诊断 JSON', '⬇ Export JSON Report')}</button>
+          </div>
+        `;
+        document.getElementById('btn-rescan').onclick = () => loadState(true).then(() => JOVQO.toast(L('已完成实时主机硬件探测', 'Live host scan complete'), 'success'));
+        document.getElementById('btn-export-report').onclick = () => {
+          JOVQO.downloadFile(`jovqo-real-hardware-${Date.now()}.json`, JSON.stringify(state, null, 2), 'application/json');
+          JOVQO.toast(L('已导出真实主机硬件报告 JSON', 'Exported host hardware report JSON'), 'success');
+        };
+
+        document.getElementById('drv-kpis').innerHTML = `
+          <div class="glass-card kpi-card"><span class="kpi-label">${L('真实 CPU 核心', 'Real CPU Cores')}</span><span class="kpi-value">${h.cpuCores}</span><span class="kpi-sub">${JOVQO.escapeHtml(h.cpuModel.slice(0, 34))}</span></div>
+          <div class="glass-card kpi-card"><span class="kpi-label">${L('物理内存占用', 'Physical Memory')}</span><span class="kpi-value">${h.memUsedPct}%</span><span class="kpi-sub">${JOVQO.formatBytes(h.usedMem)} / ${JOVQO.formatBytes(h.totalMem)}</span></div>
+          <div class="glass-card kpi-card"><span class="kpi-label">${L('探测到的真实硬件节点', 'Detected Hardware Nodes')}</span><span class="kpi-value">${state.devices.length}</span><span class="kpi-sub">PCI / Block / Network</span></div>
+          <div class="glass-card kpi-card"><span class="kpi-label">${L('系统安装机制状态', 'OS Installer Status')}</span><span class="kpi-value" style="font-size:17px;color:${cap.elevated ? 'var(--jade-400)' : 'var(--gold-300)'};">${cap.elevated ? L('已提权可用', 'Elevated') : L('一般权限', 'Standard')}</span><span class="kpi-sub">${h.platform === 'win32' ? 'pnputil.exe / msiexec' : h.platform === 'darwin' ? 'installer / kmutil' : 'apt-get / dpkg / modprobe'}</span></div>
+        `;
+
+        const tabs = [
+          { id: 'install', label: L('真实驱动安装与验证', 'Native Install & Verify') },
+          { id: 'devices', label: L('真实硬件与绑定驱动', 'Hardware & Drivers') },
+          { id: 'modules', label: L('内核模块 / 系统驱动表', 'Kernel Modules') },
+          { id: 'storage', label: L('磁盘挂载与温度传感器', 'Mounts & Thermals') },
+          { id: 'backups', label: L('真实快照备份管理', 'Snapshots') },
+          { id: 'sensors', label: L('实时 CPU / 内存监控', 'Live Monitor') }
+        ];
+        const tb = document.getElementById('drv-tabs');
+        tb.innerHTML = tabs.map((t) => `<button class="tab-btn ${activeTab === t.id ? 'active' : ''}" data-tab="${t.id}">${JOVQO.escapeHtml(t.label)}</button>`).join('');
+        tb.querySelectorAll('[data-tab]').forEach((b) => { b.onclick = () => { activeTab = b.dataset.tab; renderAll(); }; });
+
+        renderTab();
+      }
+
+      function renderTab() {
+        const box = document.getElementById('drv-content');
+        const cap = state.installerCapabilities || { platform: state.host.platform, mechanisms: [] };
+        const isWin = cap.platform === 'win32';
+        const isMac = cap.platform === 'darwin';
+
+        if (activeTab === 'install') {
+          const installedOs = state.installedOsDrivers || {};
+          const logs = state.installLogs || [];
+          const mechLabels = {
+            win_inf: L('Windows PnPUtil (.inf 驱动安装)', 'Windows PnPUtil (.inf Driver Install)'),
+            win_msi: L('Windows Installer (.msi 驱动封装)', 'Windows Installer (.msi Driver Package)'),
+            linux_deb: L('Linux DEB 本地驱动封装 (.deb)', 'Linux DEB Driver Package (.deb)'),
+            linux_apt: L('Linux APT 官方驱动/固件套件', 'Linux APT Official Driver/Firmware Package'),
+            linux_modprobe: L('Linux 内核模块加载 (modprobe / .ko)', 'Linux Kernel Module Load (modprobe / .ko)'),
+            mac_pkg: L('macOS Installer (.pkg)', 'macOS Installer (.pkg)'),
+            mac_kext: L('macOS Kernel Extension (.kext)', 'macOS Kernel Extension (.kext)')
+          };
+
+          box.innerHTML = `
+            <div class="grid-2" style="margin-bottom:18px;align-items:start;">
+              <div class="glass-panel" style="padding:20px;">
+                <div class="flex-between" style="margin-bottom:12px;">
+                  <h3 style="color:var(--gold-300);">${L('执行系统原生驱动安装并验证', 'Run Native OS Driver Install & Verify')}</h3>
+                  <span class="badge ${cap.elevated ? 'badge-jade' : 'badge-amber'}">${cap.elevated ? L('具备安装权限', 'Elevated Ready') : L('无提权将如实返回 OS 拒绝', 'Non-Admin: Honest OS Error')}</span>
+                </div>
+
+                <div class="glass-subtle" style="padding:10px 12px;margin-bottom:14px;font-size:12px;">
+                  <div style="color:var(--gold-300);font-weight:600;margin-bottom:4px;">${L('当前操作系统支持的真实安装引擎：', 'Detected Native OS Installers:')}</div>
+                  ${(cap.mechanisms || []).map((m) => `
+                    <div class="mono text-muted" style="margin-top:3px;">• ${JOVQO.escapeHtml(mechLabels[m.id] || m.id)} → <span class="text-jade">${JOVQO.escapeHtml(m.tool)}</span></div>
+                  `).join('')}
+                </div>
+
+                <div class="form-group">
+                  <label class="form-label">${L('选择原生安装机制', 'Native Installer Mechanism')}</label>
+                  <select class="select" id="inst-method">
+                    ${(cap.mechanisms || []).map((m) => `<option value="${m.id}">${JOVQO.escapeHtml(mechLabels[m.id] || m.id)} ${m.available ? '' : L('(未安装此工具)', '(tool missing)')}</option>`).join('')}
+                  </select>
+                </div>
+
+                <div class="form-group" id="grp-pkg" style="display:${!isWin && !isMac ? 'block' : 'none'};">
+                  <label class="form-label">${L('Linux 驱动/固件/硬件套件名 (如 pciutils / usbutils / alsa-utils)', 'Linux Driver/Firmware Package Name (e.g. pciutils / usbutils)')}</label>
+                  <input class="input mono" id="inst-pkg" placeholder="${L('输入真实套件名，例如 usbutils', 'Enter real Debian/Ubuntu package name, e.g. usbutils')}">
+                </div>
+
+                <div class="form-group" id="grp-mod" style="display:none;">
+                  <label class="form-label">${L('Linux 内核模块名称 (modprobe)', 'Linux Kernel Module Name (modprobe)')}</label>
+                  <input class="input mono" id="inst-mod" placeholder="vfat / usb_storage">
+                </div>
+
+                <div class="form-group" id="grp-path">
+                  <label class="form-label">${isWin ? L('本机真实驱动路径 (.inf / .msi)', 'Local Driver Path (.inf / .msi)') : isMac ? L('本机驱动包路径 (.pkg)', 'Local Package Path (.pkg)') : L('本机驱动包路径 (.deb / .ko，可选)', 'Local Driver Package Path (.deb / .ko)')}</label>
+                  <input class="input mono" id="inst-path" placeholder="${isWin ? 'C:\\Drivers\\Net\\e1d68x64.inf' : '/path/to/driver.deb'}">
+                </div>
+
+                <div class="form-group">
+                  <label class="form-label">${L('或上传本机真实驱动文件', 'Or Upload Real Driver Package')}</label>
+                  <div class="flex-row">
+                    <label class="btn btn-glass btn-sm" style="cursor:pointer;">
+                      ${L('选择驱动文件', 'Choose File')}
+                      <input type="file" id="inst-file" accept=".inf,.msi,.deb,.ko,.pkg" style="display:none;">
+                    </label>
+                    <span class="mono text-muted" id="inst-file-label" style="font-size:12px;">${selectedUploadFile ? JOVQO.escapeHtml(selectedUploadFile.name) : L('未选择文件', 'No file chosen')}</span>
+                  </div>
+                </div>
+
+                <div class="flex-row" style="margin-top:14px;">
+                  <button class="btn btn-gold" id="btn-run-install" style="flex:1;">${L('执行真实系统安装并验证结果', 'Execute Real OS Install & Verify')}</button>
+                </div>
+              </div>
+
+              <div class="flex-col" style="gap:16px;">
+                <div class="glass-panel" style="padding:20px;">
+                  <h3 style="color:var(--gold-300);margin-bottom:10px;">${L('真实执行与安装后系统验证结果', 'Real Execution & Post-Install OS Verification')}</h3>
+                  ${lastInstallResult ? `
+                    <div class="flex-row" style="margin-bottom:10px;flex-wrap:wrap;">
+                      <span class="badge ${lastInstallResult.installed ? 'badge-jade' : 'badge-danger'}">${lastInstallResult.installed ? L('OS 安装器返回成功', 'OS Installer Succeeded') : L('OS 安装器返回失败', 'OS Installer Failed')} (Exit ${lastInstallResult.exitCode})</span>
+                      <span class="badge ${lastInstallResult.verified ? 'badge-jade' : 'badge-amber'}">${lastInstallResult.verified ? L('系统验证通过 ✓', 'Post-Install Verified ✓') : L('系统验证未通过', 'Verification Failed')}</span>
+                    </div>
+                    <div class="form-label">${L('实际执行指令', 'Executed Command')}</div>
+                    <div class="term-box" style="margin-bottom:10px;color:var(--gold-300);">${JOVQO.escapeHtml(lastInstallResult.command)}</div>
+                    <div class="form-label">${L('系统后置验证', 'Post-Install Verification')} (${JOVQO.escapeHtml(lastInstallResult.verificationCommand || '')})</div>
+                    <div class="term-box" style="margin-bottom:10px;color:${lastInstallResult.verified ? 'var(--jade-400)' : '#ff9ba2'};">${JOVQO.escapeHtml(lastInstallResult.verificationOutput || '(empty)')}</div>
+                    <div class="form-label">${L('OS 原始 stdout / stderr', 'Raw OS stdout / stderr')}</div>
+                    <div class="term-box">${JOVQO.escapeHtml((lastInstallResult.stdout || '') + (lastInstallResult.stderr ? '\n[STDERR]\n' + lastInstallResult.stderr : '') || '(empty)')}</div>
+                  ` : `<div class="glass-subtle" style="padding:20px;color:var(--ink-muted);font-size:12.5px;">${L('尚未执行安装。点击左侧按钮后将真实调用 OS 安装机制，并立即执行安装后系统回查验证，展示原始输出。', 'No installation executed yet. Invoking the installer runs the native OS tool and verifies the post-install OS driver table with raw output.')}</div>`}
+                </div>
+
+                <div class="glass-panel" style="padding:18px;">
+                  <h3 style="color:var(--gold-300);margin-bottom:10px;font-size:14.5px;">${L('真实驱动卸载', 'Real Driver Uninstall')} (${isWin ? 'pnputil /delete-driver' : 'modprobe -r'})</h3>
+                  <div class="flex-row">
+                    <input class="input mono" id="uninst-target" placeholder="${isWin ? 'oem12.inf' : L('输入已加载的内核模块名', 'Loaded kernel module name')}">
+                    <button class="btn btn-danger btn-sm" id="btn-run-uninst">${L('卸载并验证', 'Uninstall & Verify')}</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <div class="glass-panel" style="padding:18px;">
+                <h3 style="color:var(--gold-300);margin-bottom:10px;font-size:14.5px;">${L('系统已安装驱动/固件清查', 'Installed OS Driver / Firmware Audit')}</h3>
+                <div class="term-box">${JOVQO.escapeHtml(installedOs.output || L('(当前系统未返回匹配项)', '(No matching OS entries returned)'))}</div>
+              </div>
+              <div class="glass-panel" style="padding:18px;">
+                <h3 style="color:var(--gold-300);margin-bottom:10px;font-size:14.5px;">${L('真实执行审计记录', 'Real Execution Audit Log')} (${logs.length})</h3>
+                ${logs.length === 0 ? `<div class="text-muted" style="font-size:12.5px;padding:12px 0;">${L('暂无实际执行记录（绝不预置假日志）。', 'No real executions yet (zero fabricated logs).')}</div>` : `
+                  <div class="flex-col" style="gap:8px;max-height:240px;overflow-y:auto;">
+                    ${logs.map((l) => `
+                      <div class="glass-subtle" style="padding:9px 11px;font-size:12px;">
+                        <div class="flex-between">
+                          <strong class="mono text-gold">${JOVQO.escapeHtml(l.command || l.osMechanism)}</strong>
+                          <span class="badge ${l.verified ? 'badge-jade' : 'badge-danger'}">Exit ${l.exitCode}</span>
+                        </div>
+                        <div class="text-muted mono" style="font-size:11px;margin-top:3px;">${JOVQO.formatTime(l.timestamp)} · ${JOVQO.escapeHtml(l.verificationOutput || '')}</div>
+                      </div>
+                    `).join('')}
+                  </div>
+                `}
+              </div>
+            </div>
+          `;
+
+          const methodSel = box.querySelector('#inst-method');
+          const syncMethodUi = () => {
+            const m = methodSel.value;
+            box.querySelector('#grp-pkg').style.display = m === 'linux_apt' ? 'block' : 'none';
+            box.querySelector('#grp-mod').style.display = m === 'linux_modprobe' ? 'block' : 'none';
+            box.querySelector('#grp-path').style.display = m === 'linux_apt' ? 'none' : 'block';
+          };
+          methodSel.onchange = syncMethodUi;
+          syncMethodUi();
+
+          box.querySelector('#inst-file').onchange = (e) => {
+            selectedUploadFile = e.target.files[0] || null;
+            box.querySelector('#inst-file-label').textContent = selectedUploadFile ? `${selectedUploadFile.name} (${JOVQO.formatBytes(selectedUploadFile.size)})` : L('未选择文件', 'No file chosen');
+          };
+
+          box.querySelector('#btn-run-install').onclick = async () => {
+            const btn = box.querySelector('#btn-run-install');
+            btn.disabled = true;
+            btn.textContent = L('正在调用系统原生安装器并验证...', 'Running OS installer & verifying...');
+            try {
+              const payload = {
+                method: methodSel.value,
+                targetPath: box.querySelector('#inst-path').value.trim(),
+                packageName: box.querySelector('#inst-pkg').value.trim(),
+                moduleName: box.querySelector('#inst-mod').value.trim()
+              };
+              if (selectedUploadFile) {
+                payload.filename = selectedUploadFile.name;
+                payload.dataBase64 = await new Promise((res) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1]); r.readAsDataURL(selectedUploadFile); });
+              }
+              const res = await fetch('/api/driver/install', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+              const data = await res.json();
+              if (data.command) {
+                lastInstallResult = data;
+                if (data.installLogs) state.installLogs = data.installLogs;
+                if (data.installedOsDrivers) state.installedOsDrivers = data.installedOsDrivers;
+                JOVQO.toast(data.verified ? L('真实驱动安装与系统验证通过！', 'Real driver install & OS verification passed!') : L(`系统安装器返回 Exit ${data.exitCode}`, `OS installer returned Exit ${data.exitCode}`), data.verified ? 'success' : 'error');
+                renderTab();
+              } else {
+                JOVQO.toast(data.error || L('参数无效', 'Invalid arguments'), 'error');
+              }
+            } catch (err) { JOVQO.toast(err.message, 'error'); }
+            finally { btn.disabled = false; btn.textContent = L('执行真实系统安装并验证结果', 'Execute Real OS Install & Verify'); }
+          };
+
+          box.querySelector('#btn-run-uninst').onclick = async () => {
+            const target = box.querySelector('#uninst-target').value.trim();
+            if (!target) return JOVQO.toast(L('请输入驱动标识', 'Enter driver identifier'), 'error');
+            try {
+              const res = await fetch('/api/driver/uninstall', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ target }) });
+              const data = await res.json();
+              lastInstallResult = { installed: data.uninstalled, ...data };
+              if (data.installLogs) state.installLogs = data.installLogs;
+              JOVQO.toast(data.verified ? L('已卸载并通过系统验证', 'Uninstalled & verified') : (data.error || `Exit ${data.exitCode}`), data.verified ? 'success' : 'error');
+              renderTab();
+            } catch (err) { JOVQO.toast(err.message, 'error'); }
+          };
+          return;
+        }
+
+        if (activeTab === 'devices') {
+          const catMap = { 'PCI 总线设备': 'PCI Bus Device', '存储块设备': 'Block Storage', '网络接口': 'Network Interface', 'PCI 總線設備': 'PCI Bus Device', '儲存塊設備': 'Block Storage', '網路介面': 'Network Interface', 'Windows 系統驅動': 'Windows System Driver' };
+          const trCat = (c) => (JOVQO.lang() === 'en' ? (catMap[c] || c) : c);
+          const cats = ['all', ...Array.from(new Set(state.devices.map((d) => d.category)))];
+          const list = catFilter === 'all' ? state.devices : state.devices.filter((d) => d.category === catFilter);
+          box.innerHTML = `
+            <div class="flex-row" style="margin-bottom:14px;flex-wrap:wrap;">
+              ${cats.map((c) => `<button class="btn ${catFilter === c ? 'btn-gold' : 'btn-glass'} btn-sm" data-cat="${JOVQO.escapeHtml(c)}">${c === 'all' ? L(`全部设备 (${state.devices.length})`, `All Devices (${state.devices.length})`) : JOVQO.escapeHtml(trCat(c))}</button>`).join('')}
+            </div>
+            <div class="table-wrap">
+              <table class="jovqo-table">
+                <thead><tr><th>${L('设备类别', 'Category')}</th><th>${L('设备名称', 'Device')}</th><th>${L('绑定驱动', 'Bound Driver')}</th><th>${L('状态', 'Status')}</th><th>${L('硬件明细', 'Hardware Detail')}</th></tr></thead>
+                <tbody>
+                  ${list.map((d) => `
+                    <tr>
+                      <td><span class="badge badge-gold">${JOVQO.escapeHtml(trCat(d.category))}</span></td>
+                      <td class="mono"><strong>${JOVQO.escapeHtml(d.name)}</strong></td>
+                      <td class="mono text-jade">${JOVQO.escapeHtml(JOVQO.lang() === 'en' && d.driver.includes('未') ? 'unbound' : JOVQO.lang() === 'en' && d.driver.includes('内核') ? 'built-in' : d.driver)}</td>
+                      <td><span class="badge badge-muted mono">${JOVQO.escapeHtml(d.status)}</span></td>
+                      <td class="mono text-muted" style="font-size:12px;">${JOVQO.escapeHtml(d.detail)}</td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          `;
+          box.querySelectorAll('[data-cat]').forEach((b) => { b.onclick = () => { catFilter = b.dataset.cat; renderTab(); }; });
+          return;
+        }
+
+        if (activeTab === 'modules') {
+          box.innerHTML = `
+            <div class="glass-panel" style="padding:18px;">
+              <h3 style="color:var(--gold-300);margin-bottom:12px;">${L('系统内核模块 / 驱动表', 'Kernel Modules / System Drivers')} (${state.kernelModules.length})</h3>
+              ${state.kernelModules.length === 0
+                ? `<div class="glass-subtle" style="padding:20px;color:var(--ink-muted);">${L('当前内核或容器环境未暴露可加载模块表，无虚构条目。', 'No loadable kernel module table exposed in this environment (zero fabricated rows).')}</div>`
+                : `<div class="table-wrap"><table class="jovqo-table">
+                    <thead><tr><th>${L('模块名', 'Module')}</th><th>${L('占用', 'Size')}</th><th>${L('引用', 'Refs')}</th><th>${L('状态', 'State')}</th></tr></thead>
+                    <tbody>${state.kernelModules.map((m) => `<tr><td class="mono text-gold"><strong>${JOVQO.escapeHtml(m.name)}</strong></td><td class="mono">${m.sizeBytes ? JOVQO.formatBytes(m.sizeBytes) : '-'}</td><td class="mono">${m.instances}</td><td><span class="badge badge-jade mono">${JOVQO.escapeHtml(m.state)}</span></td></tr>`).join('')}</tbody>
+                  </table></div>`}
+            </div>
+          `;
+          return;
+        }
+
+        if (activeTab === 'storage') {
+          box.innerHTML = `
+            <div class="grid-2">
+              <div class="glass-panel" style="padding:18px;">
+                <h3 style="color:var(--gold-300);margin-bottom:12px;">${L('真实磁盘分区挂载', 'Real Filesystem Mounts')} (${state.mounts.length})</h3>
+                <div class="table-wrap"><table class="jovqo-table">
+                  <thead><tr><th>${L('挂载点', 'Mount')}</th><th>${L('已用 / 总量', 'Used / Total')}</th><th>${L('占用率', 'Use%')}</th></tr></thead>
+                  <tbody>${state.mounts.map((m) => `<tr><td class="mono"><strong>${JOVQO.escapeHtml(m.mount)}</strong></td><td class="mono">${JOVQO.formatBytes(m.used)} / ${JOVQO.formatBytes(m.total)}</td><td><span class="badge badge-gold mono">${JOVQO.escapeHtml(m.usePct)}</span></td></tr>`).join('')}</tbody>
+                </table></div>
+              </div>
+              <div class="glass-panel" style="padding:18px;">
+                <h3 style="color:var(--gold-300);margin-bottom:12px;">${L('硬件温度传感器', 'Thermal Sensors')}</h3>
+                ${state.thermals.length === 0
+                  ? `<div class="glass-subtle" style="padding:22px;color:var(--ink-muted);">${L('当前主机/虚拟机未暴露硬件温度传感器（诚实显示，绝不伪造模拟温度）。', 'No hardware thermal zones exposed by this host/VM (zero simulated readings).')}</div>`
+                  : `<div class="flex-col">${state.thermals.map((t) => `<div class="glass-subtle flex-between" style="padding:10px 14px;"><span>${JOVQO.escapeHtml(t.zone)}</span><span class="mono text-gold">${t.tempC} °C</span></div>`).join('')}</div>`}
+              </div>
+            </div>
+          `;
+          return;
+        }
+
+        if (activeTab === 'backups') {
+          box.innerHTML = `
+            <div class="glass-panel" style="padding:20px;">
+              <div class="flex-between" style="margin-bottom:14px;flex-wrap:wrap;gap:10px;">
+                <h3 style="color:var(--gold-300);">${L('真实硬件与内核快照存档', 'Real Hardware & Kernel Snapshots')}</h3>
+                <div class="flex-row">
+                  <input class="input" id="bak-name" placeholder="${L('快照备注（可选）', 'Snapshot note (optional)')}" style="width:220px;">
+                  <button class="btn btn-gold btn-sm" id="btn-create-bak">${L('＋ 保存当前真实快照', '+ Save Real Snapshot')}</button>
+                </div>
+              </div>
+              <div class="table-wrap"><table class="jovqo-table">
+                <thead><tr><th>${L('名称', 'Name')}</th><th>${L('设备/模块', 'Devices / Mods')}</th><th>${L('大小', 'Size')}</th><th>${L('时间', 'Created')}</th><th>${L('操作', 'Actions')}</th></tr></thead>
+                <tbody>
+                  ${state.backups.length === 0
+                    ? `<tr><td colspan="5" class="text-muted" style="text-align:center;padding:24px;">${L('暂无快照', 'No snapshots saved yet')}</td></tr>`
+                    : state.backups.map((b) => `<tr><td><strong>${JOVQO.escapeHtml(b.name)}</strong></td><td class="mono">${b.deviceCount} / ${b.moduleCount || 0}</td><td class="mono">${JOVQO.formatBytes(b.size)}</td><td class="mono text-muted">${JOVQO.formatTime(b.createdAt)}</td><td><a class="btn btn-glass btn-sm" href="/api/driver/backups/${b.id}" download>JSON</a> <button class="btn btn-danger btn-sm" data-delbak="${b.id}">${L('删', 'Del')}</button></td></tr>`).join('')}
+                </tbody>
+              </table></div>
+            </div>
+          `;
+          box.querySelector('#btn-create-bak').onclick = async () => {
+            try {
+              const r = await JOVQO.api('/api/driver/backups', { method: 'POST', body: { name: box.querySelector('#bak-name').value.trim() } });
+              state.backups = r.backups; JOVQO.toast(L('快照已保存', 'Snapshot saved'), 'success'); renderTab();
+            } catch (e) { JOVQO.toast(e.message, 'error'); }
+          };
+          box.querySelectorAll('[data-delbak]').forEach((b) => { b.onclick = async () => { const r = await JOVQO.api(`/api/driver/backups/${b.dataset.delbak}`, { method: 'DELETE' }); state.backups = r.backups; renderTab(); }; });
+          return;
+        }
+
+        if (activeTab === 'sensors') {
+          box.innerHTML = `
+            <div class="grid-2">
+              <div class="glass-panel" style="padding:18px;">
+                <div class="flex-between" style="margin-bottom:10px;"><strong class="text-gold">${L('真实 CPU 负载率', 'Live CPU Load')}</strong><span class="mono text-jade" id="live-cpu">${state.host.cpuUsagePct}%</span></div>
+                <canvas id="canvas-cpu" width="480" height="160" style="width:100%;height:160px;border-radius:10px;background:rgba(4,14,10,0.65);"></canvas>
+              </div>
+              <div class="glass-panel" style="padding:18px;">
+                <div class="flex-between" style="margin-bottom:10px;"><strong class="text-gold">${L('真实内存占用率', 'Live RAM Usage')}</strong><span class="mono text-gold" id="live-mem">${state.host.memUsedPct}%</span></div>
+                <canvas id="canvas-mem" width="480" height="160" style="width:100%;height:160px;border-radius:10px;background:rgba(4,14,10,0.65);"></canvas>
+              </div>
+            </div>
+          `;
+          drawCharts();
+        }
+      }
+
+      function drawCharts() {
+        const plot = (id, arr, color) => {
+          const c = document.getElementById(id); if (!c) return;
+          const ctx = c.getContext('2d'); const w = c.width, h = c.height;
+          ctx.clearRect(0, 0, w, h);
+          if (arr.length < 2) return;
+          ctx.beginPath();
+          arr.forEach((v, i) => { const x = (i / (arr.length - 1)) * w; const y = h - 10 - (v / 100) * (h - 20); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
+          ctx.strokeStyle = color; ctx.lineWidth = 2.4; ctx.stroke();
+        };
+        plot('canvas-cpu', cpuHist, '#29c28b'); plot('canvas-mem', memHist, '#d4af37');
+      }
+
+      setInterval(async () => {
+        if (activeTab !== 'sensors') return;
+        try {
+          const f = await JOVQO.api('/api/driver/state');
+          state.host = f.host;
+          cpuHist.push(f.host.cpuUsagePct); if (cpuHist.length > 40) cpuHist.shift();
+          memHist.push(f.host.memUsedPct); if (memHist.length > 40) memHist.shift();
+          const lc = document.getElementById('live-cpu'); if (lc) lc.textContent = `${f.host.cpuUsagePct}%`;
+          const lm = document.getElementById('live-mem'); if (lm) lm.textContent = `${f.host.memUsedPct}%`;
+          drawCharts();
+        } catch (_) {}
+      }, 2000);
+
+      window.addEventListener('jovqo-lang-change', renderAll);
+      window.addEventListener('jovqo-privacy-change', renderTop);
+      loadState(false);
+    })();
+  </script>
+</body>
+</html>

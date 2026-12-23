@@ -1,0 +1,487 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>JOVQO 邮箱 / JOVQO Mail</title>
+  <meta name="description" content="JOVQO Mail: native RFC 3501 IMAP4rev1 receiving, SMTP / Resend / Brevo free-tier sending, .eml import/export, and local RSA-2048 PGP signing.">
+  <link rel="stylesheet" href="/css/jovqo-theme.css">
+  <style>
+    .mail-grid { display: grid; grid-template-columns: 230px 330px 1fr; flex: 1; min-height: 0; overflow: hidden; }
+    @media (max-width: 1020px) { .mail-grid { grid-template-columns: 1fr; overflow-y: auto; } }
+    .mail-col { display: flex; flex-direction: column; min-height: 0; overflow: hidden; border-right: 1px solid var(--glass-border-soft); }
+    .mail-list { flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+    .mail-item { padding: 11px 12px; border-radius: 10px; cursor: pointer; border: 1px solid transparent; background: rgba(9, 28, 22, 0.45); }
+    .mail-item.active { border-color: var(--gold-400); background: rgba(212, 175, 55, 0.16); }
+    .mail-item.unread { border-left: 3px solid var(--gold-400); }
+  </style>
+</head>
+<body>
+  <div class="jovqo-shell">
+    <header class="jovqo-topbar" id="topbar"></header>
+    <div style="padding:10px 16px 0;">
+      <div class="quota-banner" style="margin-bottom:10px;" id="mail-banner"></div>
+    </div>
+
+    <div class="mail-grid">
+      <aside class="mail-col" style="padding:12px;background:rgba(7,22,17,0.72);" id="mail-folders"></aside>
+      <section class="mail-col" style="background:rgba(6,19,15,0.58);">
+        <div style="padding:10px;border-bottom:1px solid var(--glass-border-soft);">
+          <input class="input" id="mail-search">
+        </div>
+        <div class="mail-list" id="mail-list"></div>
+      </section>
+      <section class="mail-col" style="border-right:none;padding:18px 24px;overflow-y:auto;" id="mail-reader"></section>
+    </div>
+  </div>
+
+  <script src="/js/jovqo-i18n.js"></script>
+  <script src="/js/jovqo-core.js"></script>
+  <script>
+    (function () {
+      'use strict';
+
+      const L = (zh, en) => (JOVQO.lang() === 'en' ? en : zh);
+
+      let state = null;
+      let activeFolder = 'inbox';
+      let selectedId = null;
+      let searchKw = '';
+      let loadingBodyId = null;
+      let syncing = false;
+
+      function renderTop() {
+        document.title = L('JOVQO 邮箱 — 真实 IMAP4rev1 收信 / SMTP / Resend / Brevo & PGP', 'JOVQO Mail — Native IMAP4rev1 / SMTP / Resend / Brevo & RSA-2048 PGP');
+        JOVQO.renderTopbar(document.getElementById('topbar'), {
+          productId: 'mail',
+          title: { 'zh-CN': 'JOVQO 邮箱', en: 'JOVQO Mail' },
+          subtitle: { 'zh-CN': '真实 IMAP4rev1 收信 + SMTP / Resend / Brevo + RSA-2048 PGP', en: 'Native IMAP4rev1 Sync + SMTP / Resend / Brevo + RSA-2048 PGP' }
+        });
+      }
+
+      async function loadState() {
+        state = await JOVQO.api('/api/mail/state');
+        renderAll();
+      }
+
+      function renderQuotaBanner() {
+        const tr = state.transport;
+        const im = state.imap || {};
+        const boxes = (im.mailboxes && im.mailboxes.length) ? im.mailboxes : ['INBOX'];
+        const imapStatus = im.host
+          ? L(
+              `IMAP 收信：${im.host}:${im.port} (${im.user || '未设账号'}${im.lastSyncAt ? ' · 上次同步 ' + JOVQO.formatTime(im.lastSyncAt) + ' · 远端 ' + im.totalExists + ' 封' : ''})`,
+              `IMAP: ${im.host}:${im.port} (${im.user || 'no user'}${im.lastSyncAt ? ' · synced ' + JOVQO.formatTime(im.lastSyncAt) + ' · remote ' + im.totalExists : ''})`
+            )
+          : L('IMAP 收信：未配置（点右侧配置真实邮箱）', 'IMAP: Not configured (click Configure IMAP/SMTP)');
+
+        document.getElementById('mail-banner').innerHTML = `
+          <div style="flex:1;min-width:260px;">
+            <strong>${L('真实 IMAP4rev1 收信与免费发信通道上限明示（零假邮件 · 凭据可一键撤销）', 'Native IMAP4rev1 & Free-Tier Mail Limits (Zero Fake Emails · Revocable Credentials)')}</strong>
+            <div class="text-muted" style="margin-top:4px;font-size:12px;">
+              ${JOVQO.escapeHtml(imapStatus)} | ${L(
+                `发信：${tr.provider.toUpperCase()} ｜ Resend 3,000封/月(100/天) ｜ Brevo 300封/天 ｜ SMTP 受服务商日上限(Gmail 500/Outlook 300/QQ约50~100)`,
+                `Send: ${tr.provider.toUpperCase()} | Resend 3,000/mo (100/day) | Brevo 300/day | SMTP provider daily cap (Gmail 500 / Outlook 300 / QQ ~50-100)`
+              )}
+            </div>
+          </div>
+          <div class="flex-row" style="flex-wrap:wrap;">
+            <button class="btn btn-glass btn-sm" id="btn-quota-det">${L('额度与许可详情', 'Limits & License')}</button>
+            <select class="select" id="imap-mailbox-sel" style="width:120px;padding:5px 8px;font-size:12px;" title="${L('IMAP 远程邮箱目录', 'Remote IMAP Mailbox')}">
+              ${boxes.map((mb) => `<option value="${JOVQO.escapeHtml(mb)}" ${mb === (im.mailbox || 'INBOX') ? 'selected' : ''}>${JOVQO.escapeHtml(mb)}</option>`).join('')}
+            </select>
+            <button class="btn btn-jade btn-sm" id="btn-imap-sync" ${syncing ? 'disabled' : ''}>${syncing ? L('IMAP 收信中...', 'Syncing IMAP...') : L('⬇ IMAP 立即收信', '⬇ Sync IMAP')}</button>
+            <label class="btn btn-glass btn-sm" style="cursor:pointer;">${L('⬆ 导入 .eml', '⬆ Import .eml')}<input type="file" id="eml-upload" accept=".eml,.txt" style="display:none;"></label>
+            <button class="btn btn-glass btn-sm" id="btn-channel-cfg">${L('配置 IMAP / SMTP', 'Configure IMAP / SMTP')}</button>
+            <button class="btn btn-gold btn-sm" id="btn-compose">${L('✎ 撰写邮件', '✎ Compose')}</button>
+          </div>
+        `;
+        document.getElementById('btn-quota-det').onclick = () => JOVQO.openQuotaModal('mail');
+        document.getElementById('btn-imap-sync').onclick = runImapSync;
+        document.getElementById('btn-channel-cfg').onclick = openChannelModal;
+        document.getElementById('btn-compose').onclick = () => openComposeModal();
+        document.getElementById('eml-upload').onchange = handleEmlUpload;
+        document.getElementById('mail-search').placeholder = L('检索主题、发件人或正文...', 'Search subject, sender, or body...');
+      }
+
+      function renderFolders() {
+        const el = document.getElementById('mail-folders');
+        const cnt = (f) => state.messages.filter((m) => m.folder === f).length;
+        const items = [
+          { id: 'inbox', label: L('收件箱 (IMAP / .eml)', 'Inbox (IMAP / .eml)'), badge: cnt('inbox') },
+          { id: 'starred', label: L('星标邮件', 'Starred'), badge: state.messages.filter((m) => m.starred && m.folder !== 'trash').length },
+          { id: 'sent', label: L('已发送 / 已归档', 'Sent / Archived'), badge: cnt('sent') },
+          { id: 'drafts', label: L('草稿箱', 'Drafts'), badge: cnt('drafts') },
+          { id: 'archive', label: L('归档箱', 'Archive'), badge: cnt('archive') },
+          { id: 'trash', label: L('已删除', 'Trash'), badge: cnt('trash') }
+        ];
+        el.innerHTML = `
+          <div class="nav-section-label">${L('邮件箱', 'Mailboxes')}</div>
+          ${items.map((it) => `<button class="nav-item ${activeFolder === it.id ? 'active' : ''}" data-fld="${it.id}"><span>${it.label}</span><span class="nav-badge">${it.badge}</span></button>`).join('')}
+          <div class="nav-section-label" style="margin-top:10px;">${L('安全与通讯录', 'Security & Contacts')}</div>
+          <button class="nav-item ${activeFolder === 'contacts' ? 'active' : ''}" data-fld="contacts"><span>${L('联系人', 'Contacts')}</span><span class="nav-badge">${state.contacts.length}</span></button>
+          <button class="nav-item ${activeFolder === 'pgp' ? 'active' : ''}" data-fld="pgp"><span>${L('RSA-2048 PGP 密钥', 'RSA-2048 PGP Keys')}</span></button>
+        `;
+        el.querySelectorAll('[data-fld]').forEach((b) => { b.onclick = () => { activeFolder = b.dataset.fld; renderAll(); }; });
+      }
+
+      async function fetchImapBody(msgId) {
+        loadingBodyId = msgId; renderReader();
+        try {
+          const r = await JOVQO.api('/api/mail/imap/fetch-body', { method: 'POST', body: { messageId: msgId } });
+          state.messages = r.messages;
+          JOVQO.toast(L('已通过 IMAP 拉取完整邮件正文', 'Full message body fetched via IMAP'), 'success');
+        } catch (err) {
+          JOVQO.toast(`${L('IMAP 拉取正文失败', 'IMAP body fetch failed')}: ${err.message}`, 'error');
+        } finally {
+          loadingBodyId = null; renderAll();
+        }
+      }
+
+      function renderList() {
+        const listEl = document.getElementById('mail-list');
+        if (activeFolder === 'contacts' || activeFolder === 'pgp') {
+          listEl.innerHTML = `<div class="text-muted" style="padding:24px;text-align:center;font-size:12.5px;">${activeFolder === 'contacts' ? L('右侧正在显示「真实通讯录」', 'Showing Contacts on the right') : L('右侧正在显示「PGP 密钥管理」', 'Showing PGP Keys on the right')}</div>`;
+          return;
+        }
+        let list = state.messages;
+        if (activeFolder === 'starred') list = list.filter((m) => m.starred && m.folder !== 'trash');
+        else list = list.filter((m) => m.folder === activeFolder);
+        if (searchKw) {
+          const q = searchKw.toLowerCase();
+          list = list.filter((m) => (m.subject || '').toLowerCase().includes(q) || (m.from || '').toLowerCase().includes(q) || (m.body || '').toLowerCase().includes(q));
+        }
+        if (!list.length) {
+          listEl.innerHTML = `<div class="text-muted" style="padding:36px 14px;text-align:center;font-size:12.5px;">${L('暂无邮件（零假数据）。请点击上方「配置 IMAP / SMTP」并点击「⬇ IMAP 立即收信」拉取真实收件箱。', 'No messages (zero fake data). Click "Configure IMAP / SMTP" and "Sync IMAP" to fetch your real inbox.')}</div>`;
+          return;
+        }
+        listEl.innerHTML = list.map((m) => `
+          <div class="mail-item ${m.id === selectedId ? 'active' : ''} ${!m.read ? 'unread' : ''}" data-mid="${m.id}">
+            <div class="flex-between" style="margin-bottom:4px;">
+              <strong style="font-size:13px;">${JOVQO.escapeHtml(m.folder === 'sent' ? L('至: ', 'To: ') + m.to : (m.fromName || m.from))}</strong>
+              <span class="mono text-muted" style="font-size:11px;">${JOVQO.formatTime(m.date).slice(5, 16)}</span>
+            </div>
+            <div style="font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${m.starred ? '★ ' : ''}${m.signed ? '🔐 ' : ''}${JOVQO.escapeHtml(m.subject)}</div>
+            <div class="text-muted" style="font-size:11px;margin-top:3px;">${JOVQO.escapeHtml(m.deliveryInfo || '')} ${m.imapUid && !m.bodyFetched ? L('· 点此拉取正文', '· click to fetch body') : ''}</div>
+          </div>
+        `).join('');
+        listEl.querySelectorAll('[data-mid]').forEach((el) => {
+          el.onclick = async () => {
+            selectedId = el.dataset.mid;
+            const msg = state.messages.find((x) => x.id === selectedId);
+            if (msg && msg.imapUid && !msg.bodyFetched) { await fetchImapBody(msg.id); return; }
+            if (msg && !msg.read) {
+              const r = await JOVQO.api(`/api/mail/messages/${msg.id}`, { method: 'PATCH', body: { read: true } });
+              state.messages = r.messages;
+            }
+            renderAll();
+          };
+        });
+      }
+
+      function renderReader() {
+        const reader = document.getElementById('mail-reader');
+        if (activeFolder === 'contacts') {
+          reader.innerHTML = `
+            <div class="flex-between" style="margin-bottom:14px;">
+              <h2 style="color:var(--gold-300);">${L('通讯录', 'Contacts')} (${state.contacts.length})</h2>
+              <button class="btn btn-gold btn-sm" id="btn-add-ct">${L('＋ 新建联系人', '+ Add Contact')}</button>
+            </div>
+            ${state.contacts.length === 0 ? `<div class="glass-subtle" style="padding:30px;text-align:center;color:var(--ink-muted);">${L('通讯录为空（无预置假联系人），请手动添加真实联系人。', 'Contacts list is empty (zero fake contacts). Add real contacts manually.')}</div>` : `
+              <div class="grid-2">${state.contacts.map((c) => `
+                <div class="glass-card" style="padding:14px;">
+                  <div class="flex-between">
+                    <strong class="text-gold">${JOVQO.escapeHtml(c.name)}</strong>
+                    <div class="flex-row" style="gap:4px;">
+                      <button class="btn btn-glass btn-sm" data-mailto="${JOVQO.escapeHtml(c.email)}">${L('发信', 'Mail')}</button>
+                      <button class="btn btn-danger btn-sm" data-delct="${c.id}">${L('删', 'Del')}</button>
+                    </div>
+                  </div>
+                  <div class="mono text-jade" style="font-size:12.5px;margin-top:4px;">${JOVQO.escapeHtml(c.email)}</div>
+                  <div class="text-muted" style="font-size:12px;margin-top:4px;">${JOVQO.escapeHtml(c.org)} ${JOVQO.escapeHtml(c.note)}</div>
+                </div>
+              `).join('')}</div>`}
+          `;
+          reader.querySelector('#btn-add-ct').onclick = openAddContactModal;
+          reader.querySelectorAll('[data-mailto]').forEach((b) => b.onclick = () => openComposeModal({ to: b.dataset.mailto }));
+          reader.querySelectorAll('[data-delct]').forEach((b) => b.onclick = async () => {
+            const r = await JOVQO.api(`/api/mail/contacts/${b.dataset.delct}`, { method: 'DELETE' });
+            state.contacts = r.contacts; renderAll();
+          });
+          return;
+        }
+
+        if (activeFolder === 'pgp') {
+          const p = state.pgp;
+          reader.innerHTML = `
+            <div class="flex-between" style="margin-bottom:14px;">
+              <div><h2 style="color:var(--gold-300);">${L('本地真实 RSA-2048 PGP 密钥', 'Local Real RSA-2048 PGP Keys')}</h2><p class="text-muted" style="font-size:12px;margin:4px 0 0;">${L('在本机生成，私钥永不上传。', 'Generated locally; private key never leaves this machine.')}</p></div>
+              <button class="btn btn-gold btn-sm" id="btn-regen-pgp">${L('↻ 重新生成', '↻ Regenerate')}</button>
+            </div>
+            <div class="glass-panel" style="padding:18px;">
+              <div class="form-group"><label class="form-label">${L('算法 & SHA-256 指纹', 'Algorithm & SHA-256 Fingerprint')}</label><div class="mono text-jade">${JOVQO.escapeHtml(p.algorithm)} · ${JOVQO.escapeHtml(p.fingerprint)}</div></div>
+              <div class="form-group"><label class="form-label">${L('PGP 公钥 (PEM)', 'PGP Public Key (PEM)')}</label><textarea class="textarea mono" readonly style="min-height:180px;font-size:11.5px;">${JOVQO.escapeHtml(p.publicKey)}</textarea></div>
+              <button class="btn btn-glass btn-sm" id="btn-dl-pub">${L('⬇ 导出公钥 .pem', '⬇ Export Public Key .pem')}</button>
+            </div>
+          `;
+          reader.querySelector('#btn-dl-pub').onclick = () => JOVQO.downloadFile('jovqo-pgp-public.pem', p.publicKey);
+          reader.querySelector('#btn-regen-pgp').onclick = async () => {
+            const r = await JOVQO.api('/api/mail/pgp/regenerate', { method: 'POST' });
+            state.pgp = r.pgp; JOVQO.toast(L('已重新生成 RSA-2048 密钥对', 'RSA-2048 keypair regenerated'), 'success'); renderReader();
+          };
+          return;
+        }
+
+        const msg = state.messages.find((m) => m.id === selectedId);
+        if (!msg) {
+          reader.innerHTML = `<div style="padding:70px 20px;text-align:center;color:var(--ink-muted);">${L('选择左侧邮件阅读，或点击顶部「配置 IMAP / SMTP」并点击「⬇ IMAP 立即收信」。', 'Select a message on the left, or click "Configure IMAP / SMTP" and "Sync IMAP" above.')}</div>`;
+          return;
+        }
+
+        reader.innerHTML = `
+          <div class="flex-between" style="flex-wrap:wrap;gap:8px;padding-bottom:12px;border-bottom:1px solid var(--glass-border-soft);">
+            <div class="flex-row" style="flex-wrap:wrap;">
+              <button class="btn btn-gold btn-sm" id="btn-reply">${L('↩ 回复', '↩ Reply')}</button>
+              ${msg.imapUid ? `<button class="btn btn-jade btn-sm" id="btn-refetch">${L('↻ IMAP 拉取正文', '↻ Fetch IMAP Body')}</button>` : ''}
+              <button class="btn btn-glass btn-sm" id="btn-star">${msg.starred ? L('★ 取消星标', '★ Unstar') : L('☆ 星标', '☆ Star')}</button>
+              <button class="btn btn-glass btn-sm" id="btn-arc">${L('归档', 'Archive')}</button>
+              <button class="btn btn-glass btn-sm" id="btn-eml">${L('⬇ 导出 .eml', '⬇ Export .eml')}</button>
+              <button class="btn btn-danger btn-sm" id="btn-del">${msg.folder === 'trash' ? L('彻底删除', 'Purge') : L('删除', 'Delete')}</button>
+            </div>
+            ${msg.signed ? `<span class="badge badge-jade">${L('RSA-2048 SHA-256 已签名', 'RSA-2048 SHA-256 Signed')}</span>` : ''}
+          </div>
+          <h2 style="color:var(--gold-300);margin:14px 0 10px;">${JOVQO.escapeHtml(msg.subject)}</h2>
+          <div class="glass-subtle" style="padding:11px 14px;font-size:12.5px;display:flex;flex-direction:column;gap:3px;">
+            <div><span class="text-muted">${L('发件人：', 'From: ')}</span><span class="mono">${JOVQO.escapeHtml(msg.fromName ? `${msg.fromName} <${msg.from}>` : msg.from)}</span></div>
+            <div><span class="text-muted">${L('收件人：', 'To: ')}</span><span class="mono">${JOVQO.escapeHtml(msg.to)}</span></div>
+            <div><span class="text-muted">${L('来源与时间：', 'Source & Date: ')}</span><span class="text-jade">${JOVQO.escapeHtml(msg.deliveryInfo || '')}</span> · <span class="mono text-muted">${JOVQO.formatTime(msg.date)}</span></div>
+            ${msg.signature ? `<div class="mono text-muted" style="font-size:11px;">SIG: ${JOVQO.escapeHtml(msg.signature)}</div>` : ''}
+          </div>
+          ${loadingBodyId === msg.id
+            ? `<div style="padding:36px;text-align:center;color:var(--gold-300);">${L('正在通过 IMAP (UID FETCH BODY.PEEK[]) 拉取完整正文与 MIME 解码...', 'Fetching full MIME body via IMAP UID FETCH BODY.PEEK[]...')}</div>`
+            : `<div style="white-space:pre-wrap;line-height:1.8;padding:16px 0;">${JOVQO.escapeHtml(msg.body || L('(正文为空，若为 IMAP 邮件请点击上方「IMAP 拉取正文」)', '(Empty body — click "Fetch IMAP Body" above for IMAP messages)'))}</div>`}
+          ${(msg.attachments && msg.attachments.length) ? `
+            <div style="border-top:1px solid var(--glass-border-soft);padding-top:12px;">
+              <div class="form-label" style="color:var(--gold-300);margin-bottom:6px;">${L('识别到的真实附件', 'Detected Attachments')} (${msg.attachments.length})</div>
+              <div class="flex-row" style="flex-wrap:wrap;">
+                ${msg.attachments.map((a) => `<span class="badge badge-muted mono">📎 ${JOVQO.escapeHtml(a.name)} (${JOVQO.formatBytes(a.size)})</span>`).join('')}
+              </div>
+            </div>
+          ` : ''}
+        `;
+
+        reader.querySelector('#btn-reply').onclick = () => openComposeModal({ to: msg.from, subject: `Re: ${msg.subject}` });
+        const rf = reader.querySelector('#btn-refetch');
+        if (rf) rf.onclick = () => fetchImapBody(msg.id);
+        reader.querySelector('#btn-star').onclick = async () => { const r = await JOVQO.api(`/api/mail/messages/${msg.id}`, { method: 'PATCH', body: { starred: !msg.starred } }); state.messages = r.messages; renderAll(); };
+        reader.querySelector('#btn-arc').onclick = async () => { const r = await JOVQO.api(`/api/mail/messages/${msg.id}`, { method: 'PATCH', body: { folder: 'archive' } }); state.messages = r.messages; renderAll(); };
+        reader.querySelector('#btn-del').onclick = async () => {
+          if (msg.folder === 'trash') { const r = await JOVQO.api(`/api/mail/messages/${msg.id}`, { method: 'DELETE' }); state.messages = r.messages; selectedId = null; }
+          else { const r = await JOVQO.api(`/api/mail/messages/${msg.id}`, { method: 'PATCH', body: { folder: 'trash' } }); state.messages = r.messages; }
+          renderAll();
+        };
+        reader.querySelector('#btn-eml').onclick = () => {
+          const eml = [`From: ${msg.from}`, `To: ${msg.to}`, `Subject: ${msg.subject}`, `Date: ${new Date(msg.date).toUTCString()}`, `Content-Type: text/plain; charset=UTF-8`, ``, msg.body].join('\r\n');
+          JOVQO.downloadFile(`${msg.id}.eml`, eml, 'message/rfc822');
+        };
+      }
+
+      async function runImapSync() {
+        const im = state.imap || {};
+        if (!im.host || !im.user || !im.hasPass) {
+          JOVQO.toast(L('请先配置 IMAP 收信服务器、账号与授权码', 'Configure IMAP host, username, and password first'), 'error');
+          openChannelModal();
+          return;
+        }
+        syncing = true; renderQuotaBanner();
+        try {
+          const mailbox = document.getElementById('imap-mailbox-sel').value || 'INBOX';
+          const r = await JOVQO.api('/api/mail/imap/sync', { method: 'POST', body: { mailbox, limit: 25 } });
+          state.messages = r.messages;
+          state.imap.mailboxes = r.mailboxes;
+          state.imap.mailbox = r.mailbox;
+          state.imap.totalExists = r.totalExists;
+          state.imap.lastSyncAt = r.lastSyncAt;
+          activeFolder = 'inbox';
+          JOVQO.toast(L(
+            `IMAP 收信成功：${r.host} [${r.mailbox}] 共 ${r.totalExists} 封，拉取 ${r.fetchedCount} 封（新增 ${r.addedCount} 封）`,
+            `IMAP Sync OK: ${r.host} [${r.mailbox}] ${r.totalExists} total, fetched ${r.fetchedCount} (${r.addedCount} new)`
+          ), 'success');
+        } catch (err) {
+          JOVQO.toast(`${L('IMAP 收信失败', 'IMAP sync failed')}: ${err.message}`, 'error');
+        } finally {
+          syncing = false; renderAll();
+        }
+      }
+
+      function openChannelModal() {
+        const tr = state.transport;
+        const im = state.imap || {};
+        const ac = state.account;
+        JOVQO.openModal({
+          title: L('配置真实 IMAP 收信与 SMTP / Resend / Brevo 发信通道', 'Configure Native IMAP & SMTP / Resend / Brevo Channels'),
+          width: 680,
+          bodyHtml: `
+            <div class="glass-subtle" style="padding:10px 12px;font-size:12px;margin-bottom:12px;color:var(--ink-secondary);line-height:1.6;">
+              <div class="flex-row" style="flex-wrap:wrap;gap:6px;margin-bottom:8px;">
+                <span class="text-gold" style="font-weight:600;">${L('一键填入常见邮箱 IMAP/SMTP：', 'Quick Presets:')}</span>
+                <button class="btn btn-glass btn-sm" type="button" data-preset="gmail">Gmail</button>
+                <button class="btn btn-glass btn-sm" type="button" data-preset="outlook">Outlook</button>
+                <button class="btn btn-glass btn-sm" type="button" data-preset="qq">${L('QQ 邮箱', 'QQ Mail')}</button>
+                <button class="btn btn-glass btn-sm" type="button" data-preset="163">${L('网易 163', 'NetEase 163')}</button>
+              </div>
+              <div>• <strong>IMAP4rev1</strong>: ${L('支持任意标准 IMAP (TLS 993 / 明文 143)，受服务商容量与并发上限约束（如 Gmail 15 GB / ≤15并发）。', 'Any standard IMAP4rev1 (TLS 993 / plain 143), subject to provider storage & concurrency caps (e.g. Gmail 15 GB / ≤15 conns).')}</div>
+              <div>• <strong>${L('免费发信上限', 'Free Outbound Caps')}</strong>: ${L('Resend 3,000封/月(100/天) · Brevo 300封/天 · Gmail 500封/天 · Outlook 300封/天 · QQ/163 约50~100封/天。所有密钥可在隐私面板一键清除。', 'Resend 3,000/mo (100/day) · Brevo 300/day · Gmail 500/day · Outlook 300/day · QQ/163 ~50-100/day. Revoke anytime in Privacy.')}</div>
+            </div>
+
+            <h4 style="color:var(--gold-300);margin:6px 0 8px;">${L('1. IMAP 真实收信设置', '1. Native IMAP Receiving')}</h4>
+            <div class="grid-2">
+              <div class="form-group"><label class="form-label">${L('IMAP 服务器地址', 'IMAP Host')}</label><input class="input mono" id="im-host" value="${JOVQO.escapeHtml(im.host || '')}" placeholder="imap.gmail.com / imap.qq.com"></div>
+              <div class="form-group"><label class="form-label">${L('IMAP 端口 (TLS 通常 993)', 'IMAP Port (TLS 993)')}</label><input class="input mono" type="number" id="im-port" value="${im.port || 993}"></div>
+              <div class="form-group"><label class="form-label">${L('IMAP 登录账号', 'IMAP Username')}</label><input class="input mono" id="im-user" value="${JOVQO.escapeHtml(im.user || '')}" placeholder="you@example.com"></div>
+              <div class="form-group"><label class="form-label">${L('IMAP 授权码 / 应用密码', 'IMAP App Password')}</label><input class="input mono" type="password" id="im-pass" placeholder="${im.hasPass ? L('已保存（留空则保持不变）', 'Saved (leave blank to keep)') : L('输入邮箱 IMAP 授权码', 'Enter IMAP password / token')}"></div>
+            </div>
+            <div class="flex-row" style="margin-bottom:14px;">
+              <label class="flex-row" style="cursor:pointer;font-size:12.5px;"><input type="checkbox" id="im-sec" ${im.secure !== false ? 'checked' : ''}> ${L('启用 IMAPS TLS 加密 (993)', 'Use IMAPS TLS (993)')}</label>
+              <input class="input mono" id="im-box" value="${JOVQO.escapeHtml(im.mailbox || 'INBOX')}" style="width:140px;margin-left:auto;" placeholder="INBOX">
+            </div>
+
+            <h4 style="color:var(--gold-300);margin:6px 0 8px;border-top:1px solid var(--glass-border-soft);padding-top:10px;">${L('2. 发信通道设置 (SMTP / Resend / Brevo)', '2. Outbound Channel (SMTP / Resend / Brevo)')}</h4>
+            <div class="grid-2">
+              <div class="form-group"><label class="form-label">${L('发件人姓名', 'Sender Name')}</label><input class="input" id="m-name" value="${JOVQO.escapeHtml(ac.name || '')}"></div>
+              <div class="form-group"><label class="form-label">${L('发件人邮箱', 'Sender Email')}</label><input class="input mono" id="m-email" value="${JOVQO.escapeHtml(ac.email || '')}"></div>
+            </div>
+            <div class="form-group"><label class="form-label">${L('发信通道', 'Provider')}</label><select class="select" id="m-prov">
+              <option value="local" ${tr.provider==='local'?'selected':''}>${L('本地归档模式（不联网，仅签名/导出 .eml）', 'Local Archive (Offline, PGP sign & .eml export)')}</option>
+              <option value="smtp" ${tr.provider==='smtp'?'selected':''}>${L('标准 SMTP 直连 (Gmail/Outlook/QQ/163)', 'Direct SMTP (Gmail / Outlook / QQ / 163)')}</option>
+              <option value="resend" ${tr.provider==='resend'?'selected':''}>Resend Free API (3,000/mo · 100/day)</option>
+              <option value="brevo" ${tr.provider==='brevo'?'selected':''}>Brevo Free API (300/day)</option>
+            </select></div>
+            <div class="grid-2">
+              <div class="form-group"><label class="form-label">${L('SMTP 主机', 'SMTP Host')}</label><input class="input mono" id="m-host" value="${JOVQO.escapeHtml(tr.smtpHost || '')}"></div>
+              <div class="form-group"><label class="form-label">${L('SMTP 端口 (SSL 465)', 'SMTP Port (SSL 465)')}</label><input class="input mono" type="number" id="m-port" value="${tr.smtpPort || 465}"></div>
+              <div class="form-group"><label class="form-label">${L('SMTP 账号', 'SMTP Username')}</label><input class="input mono" id="m-user" value="${JOVQO.escapeHtml(tr.smtpUser || '')}"></div>
+              <div class="form-group"><label class="form-label">${L('SMTP 授权码 / Resend & Brevo Key', 'SMTP Password / Resend & Brevo Key')}</label><input class="input mono" type="password" id="m-secret" placeholder="${L('留空保持不变', 'Leave blank to keep')}"></div>
+            </div>
+            <div class="flex-row" style="justify-content:flex-end;margin-top:8px;">
+              <button class="btn btn-gold" id="m-save">${L('保存配置', 'Save')}</button>
+              <button class="btn btn-jade" id="m-save-sync">${L('保存并立即 IMAP 收信', 'Save & Sync IMAP')}</button>
+            </div>
+          `,
+          onMount(b) {
+            const PRESETS = {
+              gmail: { imH: 'imap.gmail.com', imP: 993, smH: 'smtp.gmail.com', smP: 465 },
+              outlook: { imH: 'outlook.office365.com', imP: 993, smH: 'smtp.office365.com', smP: 587 },
+              qq: { imH: 'imap.qq.com', imP: 993, smH: 'smtp.qq.com', smP: 465 },
+              163: { imH: 'imap.163.com', imP: 993, smH: 'smtp.163.com', smP: 465 }
+            };
+            b.querySelectorAll('[data-preset]').forEach((btn) => {
+              btn.onclick = () => {
+                const p = PRESETS[btn.dataset.preset];
+                b.querySelector('#im-host').value = p.imH; b.querySelector('#im-port').value = p.imP; b.querySelector('#im-sec').checked = true;
+                b.querySelector('#m-host').value = p.smH; b.querySelector('#m-port').value = p.smP; b.querySelector('#m-prov').value = 'smtp';
+              };
+            });
+            const saveCfg = async (thenSync) => {
+              const prov = b.querySelector('#m-prov').value;
+              const secVal = b.querySelector('#m-secret').value;
+              await JOVQO.api('/api/mail/config', {
+                method: 'PATCH',
+                body: {
+                  name: b.querySelector('#m-name').value, email: b.querySelector('#m-email').value, provider: prov,
+                  smtpHost: b.querySelector('#m-host').value, smtpPort: Number(b.querySelector('#m-port').value), smtpSecure: true,
+                  smtpUser: b.querySelector('#m-user').value, smtpPass: prov === 'smtp' ? secVal : '', apiKey: (prov === 'resend' || prov === 'brevo') ? secVal : '',
+                  imapHost: b.querySelector('#im-host').value, imapPort: Number(b.querySelector('#im-port').value), imapSecure: b.querySelector('#im-sec').checked,
+                  imapUser: b.querySelector('#im-user').value, imapPass: b.querySelector('#im-pass').value, imapMailbox: b.querySelector('#im-box').value || 'INBOX'
+                }
+              });
+              JOVQO.closeModal(); await loadState();
+              JOVQO.toast(L('IMAP / 发信配置已保存至本机', 'IMAP / Outbound settings saved locally'), 'success');
+              if (thenSync) runImapSync();
+            };
+            b.querySelector('#m-save').onclick = () => saveCfg(false);
+            b.querySelector('#m-save-sync').onclick = () => saveCfg(true);
+          }
+        });
+      }
+
+      function openComposeModal(preset = {}) {
+        JOVQO.openModal({
+          title: `${L('撰写邮件', 'Compose Mail')} (${state.transport.provider.toUpperCase()})`,
+          width: 640,
+          bodyHtml: `
+            <div class="form-group"><label class="form-label">${L('收件人邮箱', 'Recipient')}</label><input class="input mono" id="c-to" value="${JOVQO.escapeHtml(preset.to || '')}" placeholder="recipient@example.com"></div>
+            <div class="form-group"><label class="form-label">${L('主题', 'Subject')}</label><input class="input" id="c-sub" value="${JOVQO.escapeHtml(preset.subject || '')}"></div>
+            <div class="form-group"><label class="form-label">${L('正文', 'Body')}</label><textarea class="textarea" id="c-body" style="min-height:170px;">${JOVQO.escapeHtml(preset.body || '\n\n' + state.account.signature)}</textarea></div>
+            <div class="flex-between">
+              <label class="flex-row" style="cursor:pointer;font-size:12.5px;"><input type="checkbox" id="c-sign" checked> ${L('附带本地 RSA-2048 SHA-256 签名', 'Attach local RSA-2048 SHA-256 signature')}</label>
+              <div class="flex-row">
+                <button class="btn btn-glass" id="c-draft">${L('存草稿', 'Save Draft')}</button>
+                <button class="btn btn-gold" id="c-send">${state.transport.provider === 'local' ? L('本地签名归档', 'Archive Locally') : L('通过真实通道发送', 'Send Now')}</button>
+              </div>
+            </div>
+          `,
+          onMount(b) {
+            const go = async (draft) => {
+              try {
+                const r = await JOVQO.api('/api/mail/send', {
+                  method: 'POST',
+                  body: { to: b.querySelector('#c-to').value.trim(), subject: b.querySelector('#c-sub').value.trim(), body: b.querySelector('#c-body').value, sign: b.querySelector('#c-sign').checked, draft }
+                });
+                state.messages = r.messages; if (r.quotas) state.quotas = r.quotas;
+                JOVQO.closeModal(); JOVQO.toast(r.deliveryInfo, 'success'); renderAll();
+              } catch (e) { JOVQO.toast(e.message, 'error'); }
+            };
+            b.querySelector('#c-draft').onclick = () => go(true);
+            b.querySelector('#c-send').onclick = () => go(false);
+          }
+        });
+      }
+
+      function openAddContactModal() {
+        JOVQO.openModal({
+          title: L('添加真实联系人', 'Add Real Contact'),
+          bodyHtml: `
+            <div class="form-group"><label class="form-label">${L('姓名', 'Name')}</label><input class="input" id="ct-n"></div>
+            <div class="form-group"><label class="form-label">${L('邮箱', 'Email')}</label><input class="input mono" id="ct-e"></div>
+            <div class="form-group"><label class="form-label">${L('组织', 'Organization')}</label><input class="input" id="ct-o"></div>
+            <div class="form-group"><label class="form-label">${L('备注', 'Notes')}</label><input class="input" id="ct-m"></div>
+            <div class="flex-row" style="justify-content:flex-end;"><button class="btn btn-gold" id="ct-ok">${L('保存', 'Save')}</button></div>
+          `,
+          onMount(b) {
+            b.querySelector('#ct-ok').onclick = async () => {
+              const r = await JOVQO.api('/api/mail/contacts', { method: 'POST', body: { name: b.querySelector('#ct-n').value.trim(), email: b.querySelector('#ct-e').value.trim(), org: b.querySelector('#ct-o').value.trim(), note: b.querySelector('#ct-m').value.trim() } });
+              state.contacts = r.contacts; JOVQO.closeModal(); renderAll();
+            };
+          }
+        });
+      }
+
+      function handleEmlUpload(e) {
+        const f = e.target.files[0]; if (!f) return;
+        const r = new FileReader();
+        r.onload = async () => {
+          const res = await JOVQO.api('/api/mail/import-eml', { method: 'POST', body: { filename: f.name, rawEml: String(r.result) } });
+          state.messages = res.messages; selectedId = res.message.id; activeFolder = 'inbox';
+          JOVQO.toast(L(`已真实解析导入：${f.name}`, `Imported .eml: ${f.name}`), 'success');
+          renderAll();
+        };
+        r.readAsText(f);
+      }
+
+      function renderAll() {
+        renderTop();
+        renderQuotaBanner();
+        renderFolders();
+        renderList();
+        renderReader();
+      }
+
+      document.getElementById('mail-search').oninput = (e) => { searchKw = e.target.value; renderList(); };
+      window.addEventListener('jovqo-lang-change', () => { if (state) renderAll(); });
+      window.addEventListener('jovqo-privacy-change', renderTop);
+      loadState();
+    })();
+  </script>
+</body>
+</html>

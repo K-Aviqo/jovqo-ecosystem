@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>JOVQO 音乐 / JOVQO Music</title>
+  <meta name="description" content="JOVQO Music: open free-tier audio APIs (iTunes, Internet Archive, Jamendo) + local lossless 10-band EQ with explicit quota disclosure.">
+  <link rel="stylesheet" href="/css/jovqo-theme.css">
+  <style>
+    .music-layout { display: grid; grid-template-columns: 1fr 340px; gap: 16px; flex: 1; min-height: 0; padding: 14px 20px 10px; overflow: hidden; }
+    @media (max-width: 1020px) { .music-layout { grid-template-columns: 1fr; overflow-y: auto; } }
+    .player-dock { height: 82px; min-height: 82px; padding: 0 22px; background: rgba(6, 20, 15, 0.92); border-top: 1px solid var(--glass-border); display: flex; align-items: center; justify-content: space-between; gap: 18px; }
+    .track-row { display: flex; align-items: center; justify-content: space-between; padding: 10px 13px; border-radius: 11px; cursor: pointer; border: 1px solid transparent; background: rgba(9, 28, 22, 0.45); gap: 12px; }
+    .track-row:hover { border-color: rgba(212, 175, 55, 0.3); }
+    .track-row.active { background: linear-gradient(135deg, rgba(212, 175, 55, 0.18), rgba(16, 52, 39, 0.8)); border-color: var(--gold-400); }
+    .eq-grid { display: grid; grid-template-columns: repeat(10, 1fr); gap: 6px; padding: 10px 4px 4px; }
+    .eq-col { display: flex; flex-direction: column; align-items: center; gap: 5px; }
+    .eq-slider { writing-mode: vertical-lr; direction: rtl; height: 88px; width: 20px; accent-color: #d4af37; }
+  </style>
+</head>
+<body>
+  <div class="jovqo-shell">
+    <header class="jovqo-topbar" id="topbar"></header>
+    <div class="music-layout">
+      <section class="glass-panel" style="padding:16px 18px;display:flex;flex-direction:column;gap:12px;min-height:0;overflow:hidden;">
+        <div class="quota-banner" style="margin-bottom:0;" id="music-banner"></div>
+        <div class="flex-row" style="flex-wrap:wrap;" id="music-search-row"></div>
+        <div class="tab-bar" style="margin-bottom:0;padding-bottom:8px;" id="music-tabs"></div>
+        <div id="track-list" style="flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:7px;"></div>
+      </section>
+
+      <aside class="glass-panel" style="padding:16px;display:flex;flex-direction:column;gap:14px;overflow-y:auto;">
+        <div>
+          <div class="flex-between" style="margin-bottom:8px;">
+            <strong class="text-gold" id="lbl-spectrum"></strong>
+            <button class="btn btn-glass btn-sm" id="btn-viz-mode"></button>
+          </div>
+          <canvas id="viz-canvas" width="308" height="146" style="width:100%;height:146px;border-radius:12px;background:rgba(4,14,10,0.75);border:1px solid var(--glass-border-soft);"></canvas>
+          <div class="text-muted" id="lbl-cors-note" style="font-size:11px;margin-top:6px;"></div>
+        </div>
+        <div>
+          <div class="flex-between" style="margin-bottom:8px;">
+            <strong class="text-gold" id="lbl-eq"></strong>
+            <select class="select" id="eq-preset" style="width:auto;padding:4px 8px;font-size:12px;"></select>
+          </div>
+          <div class="glass-subtle" style="padding:6px;"><div class="eq-grid" id="eq-grid"></div></div>
+        </div>
+      </aside>
+    </div>
+
+    <footer class="player-dock">
+      <div class="flex-row" style="min-width:210px;max-width:260px;">
+        <div class="icon-slot-placeholder" style="width:44px;height:44px;"><span class="slot-code">MUS</span></div>
+        <div style="overflow:hidden;">
+          <div id="dock-title" style="font-weight:600;color:var(--gold-300);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></div>
+          <div id="dock-artist" class="text-muted" style="font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></div>
+        </div>
+      </div>
+      <div style="flex:1;max-width:520px;display:flex;flex-direction:column;align-items:center;gap:6px;">
+        <div class="flex-row" style="gap:10px;">
+          <button class="btn btn-glass btn-icon" id="btn-prev">⏮</button>
+          <button class="btn btn-gold btn-icon" id="btn-play" style="width:40px;height:40px;border-radius:50%;">▶</button>
+          <button class="btn btn-glass btn-icon" id="btn-next">⏭</button>
+        </div>
+        <div class="flex-row" style="width:100%;gap:10px;">
+          <span class="mono text-muted" id="time-cur" style="font-size:11.5px;width:40px;">00:00</span>
+          <input type="range" class="jovqo-range" id="seek-bar" min="0" max="100" value="0" style="flex:1;">
+          <span class="mono text-muted" id="time-dur" style="font-size:11.5px;width:40px;">00:00</span>
+        </div>
+      </div>
+      <div class="flex-row" style="min-width:190px;justify-content:flex-end;">
+        <select class="select" id="speed-select" style="width:66px;padding:4px;font-size:12px;">
+          <option value="0.75">0.75x</option><option value="1" selected>1.0x</option><option value="1.25">1.25x</option><option value="1.5">1.5x</option>
+        </select>
+        <input type="range" class="jovqo-range" id="vol-bar" min="0" max="1" step="0.02" value="0.82" style="width:90px;">
+      </div>
+    </footer>
+  </div>
+
+  <audio id="audio-el"></audio>
+  <script src="/js/jovqo-i18n.js"></script>
+  <script src="/js/jovqo-core.js"></script>
+  <script>
+    (function () {
+      'use strict';
+
+      const L = (zh, en) => (JOVQO.lang() === 'en' ? en : zh);
+      const EQ_FREQS = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+      const EQ_LABELS = ['32', '64', '125', '250', '500', '1k', '2k', '4k', '8k', '16k'];
+      const EQ_PRESETS = [
+        { id: 'flat', zh: '原声平坦', en: 'Flat', bands: [0,0,0,0,0,0,0,0,0,0] },
+        { id: 'bass', zh: '深松低音', en: 'Deep Bass', bands: [6,5,4,2,0,-1,0,2,3,2] },
+        { id: 'vocal', zh: '鎏金人声', en: 'Clear Vocal', bands: [-2,-1,0,2,4,5,4,2,1,0] },
+        { id: 'elec', zh: '电子澎湃', en: 'Electronic', bands: [5,4,2,0,-1,1,3,5,5,4] },
+        { id: 'night', zh: '深夜轻听', en: 'Late Night', bands: [2,2,1,0,-1,-2,-2,-3,-4,-5] }
+      ];
+
+      let state = null, activeTab = 'discover', searchResults = [], lastError = '', currentTrack = null, vizMode = 0, providerVal = 'itunes', queryVal = '';
+      const audio = document.getElementById('audio-el');
+      let audioCtx = null, analyser = null, eqFilters = [], graphReady = false;
+
+      function renderTop() {
+        document.title = L('JOVQO 音乐 — 开放免费音频源与 10 段均衡器', 'JOVQO Music — Open Free-Tier Audio & 10-Band EQ');
+        JOVQO.renderTopbar(document.getElementById('topbar'), {
+          productId: 'music',
+          title: { 'zh-CN': 'JOVQO 音乐', en: 'JOVQO Music' },
+          subtitle: { 'zh-CN': '开放免费音频源 (iTunes / Archive / Jamendo) + 本地 10 段 EQ', en: 'Open Free-Tier Audio (iTunes / Archive / Jamendo) + Local 10-Band EQ' }
+        });
+      }
+
+      function initWebAudioIfSameOrigin(url) {
+        if (!url.startsWith('/media/')) return;
+        if (graphReady) { if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume(); return; }
+        try {
+          const Ctx = window.AudioContext || window.webkitAudioContext; if (!Ctx) return;
+          audioCtx = new Ctx();
+          const src = audioCtx.createMediaElementSource(audio);
+          analyser = audioCtx.createAnalyser(); analyser.fftSize = 128;
+          eqFilters = EQ_FREQS.map((freq, i) => {
+            const f = audioCtx.createBiquadFilter();
+            f.type = i === 0 ? 'lowshelf' : i === EQ_FREQS.length - 1 ? 'highshelf' : 'peaking';
+            f.frequency.value = freq; f.gain.value = (state && state.eqBands[i]) || 0; return f;
+          });
+          let n = src; for (const f of eqFilters) { n.connect(f); n = f; }
+          n.connect(analyser); analyser.connect(audioCtx.destination); graphReady = true;
+        } catch (_) {}
+      }
+
+      function renderChrome() {
+        renderTop();
+        const q = state.quotas;
+        document.getElementById('music-banner').innerHTML = `
+          <div style="flex:1;min-width:260px;">
+            <strong>${L('免费开放数据源上限明示（绝不标无限 · 超限双语提示不造假）', 'Free Open-Data Limits (Never Claimed Unlimited · Honest Bilingual Errors)')}</strong>
+            <div class="text-muted" style="margin-top:4px;font-size:12px;">
+              ${L(
+                `iTunes 免Key 约20次/分(30s试听·今日${q.itunes.usedToday}) ｜ Archive 免Key 公益限流(单次≤12·今日${q.archive.usedToday}) ｜ Jamendo 需Key 35,000次/月(今日${q.jamendo.usedToday}) ｜ 本地音频受磁盘与30MB限制`,
+                `iTunes: No Key ~20 req/min (30s preview · today ${q.itunes.usedToday}) | Archive.org: No Key fair-use (≤12/query · today ${q.archive.usedToday}) | Jamendo: Free Key 35k/mo (today ${q.jamendo.usedToday}) | Local: bounded by disk & 30 MB upload`
+              )}
+            </div>
+          </div>
+          <div class="flex-row" style="flex-wrap:wrap;">
+            <button class="btn btn-glass btn-sm" id="btn-quota-det">${L('额度与许可详情', 'Limits & License')}</button>
+            <button class="btn btn-glass btn-sm" id="btn-jamendo-cfg">${L('配置 Jamendo Key', 'Jamendo Key')}</button>
+            <label class="btn btn-gold btn-sm" style="cursor:pointer;">${L('⬆ 导入本地音频', '⬆ Import Audio')}<input type="file" id="audio-upload" accept="audio/*" style="display:none;"></label>
+          </div>
+        `;
+        document.getElementById('btn-quota-det').onclick = () => JOVQO.openQuotaModal('music');
+        document.getElementById('btn-jamendo-cfg').onclick = openJamendoModal;
+        document.getElementById('audio-upload').onchange = handleAudioUpload;
+
+        document.getElementById('music-search-row').innerHTML = `
+          <select class="select" id="music-provider" style="width:255px;">
+            <option value="itunes" ${providerVal==='itunes'?'selected':''}>${L('iTunes (免Key · ~20次/分 · 30s)', 'iTunes (No Key · ~20/min · 30s)')}</option>
+            <option value="archive" ${providerVal==='archive'?'selected':''}>${L('Internet Archive (免Key · 公益限流)', 'Internet Archive (No Key · Fair-use)')}</option>
+            <option value="jamendo" ${providerVal==='jamendo'?'selected':''}>${L('Jamendo (免费Key · 35,000次/月)', 'Jamendo (Free Key · 35k/mo)')}</option>
+          </select>
+          <input class="input" id="music-query" value="${JOVQO.escapeHtml(queryVal)}" placeholder="${L('检索真实开放曲库（如 Chopin / Bach / Jazz）...', 'Search real open music (e.g. Chopin / Bach / Jazz)...')}" style="flex:1;min-width:190px;">
+          <button class="btn btn-gold btn-sm" id="btn-music-search">${L('检索真实曲库', 'Search')}</button>
+        `;
+        document.getElementById('music-provider').onchange = (e) => { providerVal = e.target.value; };
+        document.getElementById('music-query').oninput = (e) => { queryVal = e.target.value; };
+        document.getElementById('music-query').onkeydown = (e) => { if (e.key === 'Enter') doSearch(); };
+        document.getElementById('btn-music-search').onclick = doSearch;
+
+        document.getElementById('music-tabs').innerHTML = `
+          <button class="tab-btn ${activeTab==='discover'?'active':''}" data-mtab="discover">${L('开放检索结果', 'Open Results')} (${searchResults.length})</button>
+          <button class="tab-btn ${activeTab==='library'?'active':''}" data-mtab="library">${L('本地与收藏曲库', 'My Library')} (${state.tracks.length})</button>
+          <button class="tab-btn ${activeTab==='favorites'?'active':''}" data-mtab="favorites">${L('我喜欢的', 'Favorites')} (${state.tracks.filter((t) => t.favorite).length})</button>
+        `;
+        document.querySelectorAll('[data-mtab]').forEach((b) => { b.onclick = () => { activeTab = b.dataset.mtab; renderChrome(); renderList(); }; });
+
+        document.getElementById('lbl-spectrum').textContent = L('实时音频频谱', 'Live Audio Spectrum');
+        document.getElementById('btn-viz-mode').textContent = vizMode === 0 ? L('柱状频谱', 'Bars') : L('波形频谱', 'Wave');
+        document.getElementById('lbl-cors-note').textContent = L('跨域开放流受浏览器 CORS 限制时直通播放；本地导入音频支持完整 FFT 频谱与 10 段 EQ。', 'Cross-origin streams play directly; imported local audio enables full FFT spectrum & 10-band Web Audio EQ.');
+        document.getElementById('lbl-eq').textContent = L('10 段 Web Audio 参数均衡器', '10-Band Web Audio EQ');
+
+        const eqSel = document.getElementById('eq-preset');
+        eqSel.innerHTML = EQ_PRESETS.map((p) => `<option value="${p.id}" ${(state.eqPreset === p.zh || state.eqPreset === p.id) ? 'selected' : ''}>${L(p.zh, p.en)}</option>`).join('');
+
+        if (!currentTrack) {
+          document.getElementById('dock-title').textContent = L('尚未播放音轨', 'No track playing');
+          document.getElementById('dock-artist').textContent = L('请检索开放曲库或导入本地音频', 'Search open sources or import local audio');
+        }
+      }
+
+      function getCurrentList() {
+        if (activeTab === 'discover') return searchResults;
+        if (activeTab === 'favorites') return state.tracks.filter((t) => t.favorite);
+        return state.tracks;
+      }
+
+      function renderList() {
+        const list = getCurrentList();
+        const wrap = document.getElementById('track-list');
+        if (activeTab === 'discover' && lastError) {
+          wrap.innerHTML = `<div class="glass-subtle" style="padding:18px;border-color:rgba(217,83,95,0.45);color:#ff9ba2;"><strong>${L('上游开放音频源不可用或已达上限（绝不以假数据掩盖）：', 'Upstream audio source unavailable or rate-limited (zero fake fallback):')}</strong><div style="margin-top:6px;">${JOVQO.escapeHtml(lastError)}</div><div class="text-muted" style="margin-top:8px;font-size:12px;">${L('降级建议：等待冷却、切换其他开放源，或点击「导入本地音频」离线播放。', 'Fallback: wait for rate window reset, switch source, or import local audio offline.')}</div></div>`;
+          return;
+        }
+        if (!list.length) {
+          wrap.innerHTML = `<div class="glass-subtle" style="padding:36px;text-align:center;color:var(--ink-muted);">${activeTab === 'discover' ? L('输入关键词检索真实开放音频，或导入本地音频文件。', 'Enter keywords to search real open audio APIs, or import local files.') : L('当前曲库为空（零预置假歌曲）。', 'Library is empty (zero fake seed tracks).')}</div>`;
+          return;
+        }
+        wrap.innerHTML = list.map((t) => {
+          const isCur = currentTrack && currentTrack.url === t.url;
+          const inLib = state.tracks.some((x) => x.url === t.url);
+          return `
+            <div class="track-row ${isCur ? 'active' : ''}" data-play="${JOVQO.escapeHtml(t.url)}">
+              <div style="min-width:0;flex:1;">
+                <div style="font-weight:600;color:${isCur ? 'var(--gold-300)' : 'var(--ink-primary)'};">${JOVQO.escapeHtml(t.title)}</div>
+                <div class="text-muted" style="font-size:12px;">${JOVQO.escapeHtml(t.artist)} · <span class="text-jade">${JOVQO.escapeHtml(t.source)}</span></div>
+              </div>
+              <div class="flex-row" style="gap:8px;flex-shrink:0;">
+                <span class="badge badge-muted mono">${JOVQO.escapeHtml(t.format)}</span>
+                ${activeTab === 'discover'
+                  ? `<button class="btn ${inLib ? 'btn-jade' : 'btn-glass'} btn-sm" data-save="${JOVQO.escapeHtml(t.id)}">${inLib ? L('已收藏', 'Saved') : L('+ 收藏', '+ Save')}</button>`
+                  : `<button class="btn btn-ghost btn-sm" data-fav="${t.id}" style="color:${t.favorite ? '#f07178' : 'var(--ink-muted)'};">${t.favorite ? '❤' : '♡'}</button><button class="btn btn-danger btn-sm" data-del="${t.id}">${L('删', 'Del')}</button>`}
+              </div>
+            </div>
+          `;
+        }).join('');
+        wrap.querySelectorAll('.track-row').forEach((row) => { row.onclick = (e) => { if (!e.target.closest('button')) { const trk = list.find((x) => x.url === row.dataset.play); if (trk) playTrack(trk); } }; });
+        wrap.querySelectorAll('[data-save]').forEach((b) => { b.onclick = async () => { const trk = searchResults.find((x) => x.id === b.dataset.save); if (!trk) return; const r = await JOVQO.api('/api/music/save-track', { method: 'POST', body: trk }); state = r.music; JOVQO.toast(L('已收藏至曲库', 'Saved to library'), 'success'); renderChrome(); renderList(); }; });
+        wrap.querySelectorAll('[data-fav]').forEach((b) => { b.onclick = async () => { const r = await JOVQO.api('/api/music/favorite', { method: 'POST', body: { trackId: b.dataset.fav } }); state = r.music; renderChrome(); renderList(); }; });
+        wrap.querySelectorAll('[data-del]').forEach((b) => { b.onclick = async () => { const r = await JOVQO.api(`/api/music/tracks/${b.dataset.del}`, { method: 'DELETE' }); state = r.music; renderChrome(); renderList(); }; });
+      }
+
+      function playTrack(trk) {
+        currentTrack = trk;
+        audio.src = trk.url;
+        audio.playbackRate = Number(document.getElementById('speed-select').value);
+        document.getElementById('dock-title').textContent = trk.title;
+        document.getElementById('dock-artist').textContent = `${trk.artist} · ${trk.source}`;
+        initWebAudioIfSameOrigin(trk.url);
+        audio.play().catch((err) => JOVQO.toast(err.message, 'error'));
+        renderList();
+      }
+
+      function renderEq() {
+        const grid = document.getElementById('eq-grid');
+        grid.innerHTML = EQ_LABELS.map((lbl, i) => `
+          <div class="eq-col">
+            <span class="mono text-gold" style="font-size:10px;" id="eqv-${i}">${state.eqBands[i] > 0 ? '+' : ''}${state.eqBands[i]}</span>
+            <input type="range" class="eq-slider" min="-12" max="12" step="1" value="${state.eqBands[i]}" data-eqi="${i}">
+            <span class="mono text-muted" style="font-size:10px;">${lbl}</span>
+          </div>
+        `).join('');
+        grid.querySelectorAll('[data-eqi]').forEach((inp) => {
+          inp.oninput = () => { const i = Number(inp.dataset.eqi); const v = Number(inp.value); state.eqBands[i] = v; document.getElementById(`eqv-${i}`).textContent = `${v > 0 ? '+' : ''}${v}`; if (eqFilters[i]) eqFilters[i].gain.value = v; };
+          inp.onchange = () => JOVQO.api('/api/music/eq', { method: 'PATCH', body: { eqBands: state.eqBands, eqPreset: 'custom' } }).catch(() => {});
+        });
+      }
+
+      async function doSearch() {
+        if (!queryVal.trim()) return JOVQO.toast(L('请输入检索关键词', 'Enter search query'), 'error');
+        lastError = ''; activeTab = 'discover'; renderChrome();
+        document.getElementById('track-list').innerHTML = `<div class="glass-subtle" style="padding:28px;text-align:center;color:var(--gold-300);">${L('正在查询真实开放音频源...', 'Querying real open audio API...')}</div>`;
+        try {
+          const r = await JOVQO.api(`/api/music/search?provider=${encodeURIComponent(providerVal)}&q=${encodeURIComponent(queryVal.trim())}`);
+          searchResults = r.items || [];
+          if (r.quotas) state.quotas = r.quotas;
+          renderChrome(); renderList();
+        } catch (err) { searchResults = []; lastError = err.message; renderList(); }
+      }
+
+      function openJamendoModal() {
+        JOVQO.openModal({
+          title: L('配置 Jamendo 免费 API Client ID', 'Configure Jamendo Free Client ID'),
+          bodyHtml: `
+            <p class="text-muted" style="font-size:12.5px;">${L('官方非商业免费上限：35,000 次请求/月（developer.jamendo.com），密钥仅存于本机，可在隐私面板一键清除。', 'Official free non-commercial cap: 35,000 requests/month (developer.jamendo.com). Stored locally only; revocable anytime in Privacy.')}</p>
+            <div class="form-group"><label class="form-label">Client ID</label><input class="input mono" id="jam-cid" value="${JOVQO.escapeHtml((state.config && state.config.jamendoClientId) || '')}"></div>
+            <div class="flex-row" style="justify-content:flex-end;"><button class="btn btn-gold" id="jam-save">${L('保存', 'Save')}</button></div>
+          `,
+          onMount(b) {
+            b.querySelector('#jam-save').onclick = async () => {
+              const r = await JOVQO.api('/api/music/config', { method: 'PATCH', body: { jamendoClientId: b.querySelector('#jam-cid').value } });
+              state.config = r.config; JOVQO.closeModal(); JOVQO.toast(L('已保存', 'Saved'), 'success');
+            };
+          }
+        });
+      }
+
+      function handleAudioUpload(e) {
+        const file = e.target.files[0]; if (!file) return;
+        const reader = new FileReader();
+        reader.onload = async () => {
+          try {
+            const r = await JOVQO.api('/api/music/upload', { method: 'POST', body: { filename: file.name, dataBase64: String(reader.result).split(',')[1] } });
+            state = r.music; activeTab = 'library'; renderChrome(); renderList(); playTrack(r.track);
+          } catch (err) { JOVQO.toast(err.message, 'error'); }
+        };
+        reader.readAsDataURL(file);
+      }
+
+      document.getElementById('btn-play').onclick = () => { if (!currentTrack) { const l = getCurrentList(); if (l.length) playTrack(l[0]); return; } if (audio.paused) audio.play().catch(() => {}); else audio.pause(); };
+      document.getElementById('btn-prev').onclick = () => { const l = getCurrentList(); if (!l.length || !currentTrack) return; playTrack(l[(l.findIndex((x) => x.url === currentTrack.url) - 1 + l.length) % l.length]); };
+      document.getElementById('btn-next').onclick = () => { const l = getCurrentList(); if (!l.length || !currentTrack) return; playTrack(l[(l.findIndex((x) => x.url === currentTrack.url) + 1) % l.length]); };
+      document.getElementById('vol-bar').oninput = (e) => { audio.volume = Number(e.target.value); };
+      document.getElementById('speed-select').onchange = (e) => { audio.playbackRate = Number(e.target.value); };
+      document.getElementById('seek-bar').oninput = (e) => { if (audio.duration) audio.currentTime = (Number(e.target.value) / 100) * audio.duration; };
+      document.getElementById('eq-preset').onchange = async (e) => {
+        const p = EQ_PRESETS.find((x) => x.id === e.target.value) || EQ_PRESETS[0];
+        state.eqPreset = p.id; state.eqBands = [...p.bands];
+        p.bands.forEach((g, i) => { if (eqFilters[i]) eqFilters[i].gain.value = g; });
+        renderEq();
+        await JOVQO.api('/api/music/eq', { method: 'PATCH', body: { eqPreset: p.id, eqBands: p.bands } }).catch(() => {});
+      };
+      document.getElementById('btn-viz-mode').onclick = () => { vizMode = (vizMode + 1) % 2; renderChrome(); };
+      audio.addEventListener('play', () => { document.getElementById('btn-play').textContent = '⏸'; });
+      audio.addEventListener('pause', () => { document.getElementById('btn-play').textContent = '▶'; });
+      audio.addEventListener('timeupdate', () => {
+        const cur = audio.currentTime || 0, dur = audio.duration || 0;
+        document.getElementById('time-cur').textContent = JOVQO.formatDuration(cur);
+        document.getElementById('time-dur').textContent = JOVQO.formatDuration(dur);
+        if (dur > 0) document.getElementById('seek-bar').value = ((cur / dur) * 100).toFixed(1);
+      });
+
+      function drawViz() {
+        requestAnimationFrame(drawViz);
+        const c = document.getElementById('viz-canvas'); const ctx = c.getContext('2d'); const w = c.width, h = c.height;
+        ctx.clearRect(0, 0, w, h);
+        if (analyser && !audio.paused) {
+          const data = new Uint8Array(analyser.frequencyBinCount); analyser.getByteFrequencyData(data);
+          const n = Math.min(48, data.length); const bw = (w - 16) / n;
+          for (let i = 0; i < n; i++) { const bh = Math.max(3, (data[i] / 255) * (h - 20)); ctx.fillStyle = i % 2 === 0 ? '#d4af37' : '#29c28b'; ctx.fillRect(8 + i * bw, h - 8 - bh, Math.max(2, bw - 2), bh); }
+        } else {
+          ctx.fillStyle = 'rgba(127, 150, 139, 0.7)'; ctx.font = '12px sans-serif'; ctx.textAlign = 'center';
+          ctx.fillText(audio.paused ? L('等待播放（本地音频支持实时 FFT）', 'Idle (real FFT active for local audio)') : L('远程开放流直通播放中', 'Playing remote open stream'), w / 2, h / 2);
+        }
+      }
+
+      window.addEventListener('jovqo-lang-change', () => { if (state) { renderChrome(); renderList(); } });
+      window.addEventListener('jovqo-privacy-change', renderTop);
+      JOVQO.api('/api/music/state').then((data) => { state = data; audio.volume = 0.82; renderChrome(); renderEq(); renderList(); drawViz(); });
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,491 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>JOVQO 地图 / JOVQO Maps</title>
+  <meta name="description" content="JOVQO Maps: OpenStreetMap open tiles with local disk cache, Nominatim geocoding (<=1 req/s), OSRM public routing, and Haversine spherical measurement.">
+  <link rel="stylesheet" href="/css/jovqo-theme.css">
+  <style>
+    .map-shell { position: relative; flex: 1; display: flex; min-height: 0; overflow: hidden; }
+    .map-side { width: 356px; min-width: 356px; background: rgba(7, 22, 17, 0.88); border-right: 1px solid var(--glass-border); display: flex; flex-direction: column; padding: 12px 14px; gap: 10px; overflow-y: auto; z-index: 10; }
+    .map-stage { flex: 1; position: relative; overflow: hidden; cursor: grab; background: #05140f; }
+    .map-stage:active { cursor: grabbing; }
+    #map-canvas { width: 100%; height: 100%; display: block; }
+    .map-hud-tr { position: absolute; top: 12px; right: 12px; display: flex; gap: 7px; z-index: 15; flex-wrap: wrap; }
+    .map-hud-br { position: absolute; bottom: 16px; right: 14px; display: flex; flex-direction: column; gap: 6px; z-index: 15; }
+    .map-hud-bl { position: absolute; bottom: 14px; left: 14px; padding: 6px 12px; border-radius: 10px; background: rgba(6, 20, 15, 0.86); border: 1px solid var(--glass-border); font-family: var(--font-mono); font-size: 11px; color: var(--gold-300); z-index: 15; }
+    .res-item { padding: 9px 11px; border-radius: 9px; background: rgba(12, 36, 28, 0.55); border: 1px solid rgba(255,255,255,0.06); cursor: pointer; }
+    .res-item:hover { border-color: rgba(212, 175, 55, 0.42); }
+  </style>
+</head>
+<body>
+  <div class="jovqo-shell">
+    <header class="jovqo-topbar" id="topbar"></header>
+    <div class="map-shell">
+      <aside class="map-side">
+        <div class="glass-subtle" style="padding:10px 11px;font-size:11.5px;line-height:1.5;border-color:rgba(212,175,55,0.28);" id="map-quota-box"></div>
+        <div class="flex-row">
+          <select class="select" id="tile-style" style="flex:1;"></select>
+        </div>
+        <div class="tab-bar" id="map-tabs" style="margin-bottom:0;padding-bottom:8px;"></div>
+        <div id="map-side-body" style="flex:1;overflow-y:auto;"></div>
+      </aside>
+
+      <div class="map-stage" id="map-wrap">
+        <canvas id="map-canvas"></canvas>
+        <div class="map-hud-tr">
+          <button class="btn btn-glass btn-sm" id="btn-measure"></button>
+          <button class="btn btn-glass btn-sm" id="btn-pin"></button>
+          <button class="btn btn-gold btn-sm" id="btn-export-geo"></button>
+        </div>
+        <div class="map-hud-br">
+          <button class="btn btn-glass btn-icon" id="btn-zin">＋</button>
+          <button class="btn btn-glass btn-icon" id="btn-zout">－</button>
+          <button class="btn btn-glass btn-icon" id="btn-reset">◎</button>
+        </div>
+        <div class="map-hud-bl" id="coord-hud">WGS-84 · © OpenStreetMap contributors</div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/js/jovqo-i18n.js"></script>
+  <script src="/js/jovqo-core.js"></script>
+  <script>
+    (function () {
+      'use strict';
+
+      const L = (zh, en) => (JOVQO.lang() === 'en' ? en : zh);
+
+      // Real Web Mercator (EPSG:3857) Math
+      const TILE_SIZE = 256;
+      function lonToX(lon, z) { return ((lon + 180) / 360) * Math.pow(2, z) * TILE_SIZE; }
+      function latToY(lat, z) {
+        const rad = (lat * Math.PI) / 180;
+        return ((1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2) * Math.pow(2, z) * TILE_SIZE;
+      }
+      function xToLon(x, z) { return (x / (Math.pow(2, z) * TILE_SIZE)) * 360 - 180; }
+      function yToLat(y, z) {
+        const n = Math.PI - (2 * Math.PI * y) / (Math.pow(2, z) * TILE_SIZE);
+        return (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
+      }
+      function haversineKm(lat1, lon1, lat2, lon2) {
+        const R = 6371.0088;
+        const dLat = ((lat2 - lat1) * Math.PI) / 180;
+        const dLon = ((lon2 - lon1) * Math.PI) / 180;
+        const a = Math.sin(dLat / 2) ** 2 + Math.cos((lat1 * Math.PI) / 180) * Math.cos((lat2 * Math.PI) / 180) * Math.sin(dLon / 2) ** 2;
+        return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+      }
+
+      let state = null;
+      let sideTab = 'search';
+      let tileStyle = 'osm';
+      let centerLat = 31.2304;
+      let centerLon = 121.4737;
+      let zoom = 11;
+      let dragging = false, dragLast = null;
+      let searchResults = [], searchErr = '', geoQueryVal = '';
+      let routeFrom = { lat: 31.2304, lon: 121.4737 };
+      let routeTo = { lat: 31.2397, lon: 121.4998 };
+      let routeProfile = 'driving';
+      let activeRoute = null, routeErr = '';
+      let measureMode = false, measurePts = [];
+      let pinMode = false;
+      let tileOnlineStatus = 'idle';
+
+      const tileCache = new Map();
+      const canvas = document.getElementById('map-canvas');
+      const ctx = canvas.getContext('2d');
+
+      function renderTop() {
+        document.title = L('JOVQO 地图 — OpenStreetMap 开放瓦片 · Nominatim · OSRM', 'JOVQO Maps — OpenStreetMap Tiles · Nominatim · OSRM');
+        JOVQO.renderTopbar(document.getElementById('topbar'), {
+          productId: 'maps',
+          title: { 'zh-CN': 'JOVQO 地图', en: 'JOVQO Maps' },
+          subtitle: { 'zh-CN': 'OpenStreetMap 开放瓦片 · Nominatim 检索 · OSRM 真实导航', en: 'OpenStreetMap Open Tiles · Nominatim Geocoding · OSRM Routing' }
+        });
+      }
+
+      function renderChrome() {
+        renderTop();
+        const q = state.quotas;
+        document.getElementById('map-quota-box').innerHTML = `
+          <div class="flex-between" style="gap:6px;margin-bottom:4px;">
+            <strong class="text-gold">${L('开放地理数据源与官方限流上限', 'Open Geo Free-Tier Limits')}</strong>
+            <button class="btn btn-glass btn-sm" id="btn-quota-det" style="padding:2px 7px;font-size:11px;">${L('详情', 'Details')}</button>
+          </div>
+          <div class="text-muted">
+            ${L(
+              `瓦片：ODbL 公益限流，禁批量抓取，本机复用缓存（今日 ${q.osmTile.usedToday}） ｜ Nominatim：≤1次/秒，单次≤8（已用 ${q.nominatim.usedToday}） ｜ OSRM：公益 Demo 限流（已用 ${q.osrm.usedToday}）`,
+              `Tiles: ODbL fair-use, no bulk scraping, disk-cached (today ${q.osmTile.usedToday}) | Nominatim: ≤1 req/s, ≤8/query (today ${q.nominatim.usedToday}) | OSRM: public demo fair-use (today ${q.osrm.usedToday})`
+            )}
+          </div>
+        `;
+        document.getElementById('btn-quota-det').onclick = () => JOVQO.openQuotaModal('maps');
+
+        const sel = document.getElementById('tile-style');
+        sel.innerHTML = `
+          <option value="osm" ${tileStyle==='osm'?'selected':''}>${L('OpenStreetMap 标准瓦片 (ODbL · 免Key)', 'OpenStreetMap Standard (ODbL · No Key)')}</option>
+          <option value="hot" ${tileStyle==='hot'?'selected':''}>${L('OSM 人道主义清晰图层 (ODbL · 免Key)', 'HOT-OSM Humanitarian Layer (ODbL · No Key)')}</option>
+          <option value="topo" ${tileStyle==='topo'?'selected':''}>${L('OpenTopoMap 地形等高线 (CC-BY-SA · 免Key)', 'OpenTopoMap Contour (CC-BY-SA · No Key)')}</option>
+        `;
+
+        document.getElementById('map-tabs').innerHTML = `
+          <button class="tab-btn ${sideTab==='search'?'active':''}" data-mtab="search">${L('地名检索', 'Search')}</button>
+          <button class="tab-btn ${sideTab==='route'?'active':''}" data-mtab="route">${L('OSRM 导航', 'OSRM Route')}</button>
+          <button class="tab-btn ${sideTab==='saved'?'active':''}" data-mtab="saved">${L('坐标收藏', 'Bookmarks')}</button>
+          <button class="tab-btn ${sideTab==='cache'?'active':''}" data-mtab="cache">${L('瓦片缓存', 'Tile Cache')}</button>
+        `;
+        document.querySelectorAll('#map-tabs .tab-btn').forEach((b) => {
+          b.onclick = () => { sideTab = b.dataset.mtab; renderChrome(); renderSide(); };
+        });
+
+        document.getElementById('btn-measure').textContent = measureMode ? L('📏 测距中(点击地图)', '📏 Measuring (click map)') : L('📏 球面测距：关', '📏 Measure: Off');
+        document.getElementById('btn-pin').textContent = L('📍 点地图收藏坐标', '📍 Pin Coordinates');
+        document.getElementById('btn-export-geo').textContent = L('⬇ 导出 GeoJSON', '⬇ Export GeoJSON');
+        document.getElementById('btn-reset').title = L('重置视野', 'Reset View');
+      }
+
+      function resize() {
+        const wrap = document.getElementById('map-wrap');
+        canvas.width = wrap.clientWidth * devicePixelRatio;
+        canvas.height = wrap.clientHeight * devicePixelRatio;
+        ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+        drawMap();
+      }
+
+      function latLonToScreen(lat, lon) {
+        const wrap = document.getElementById('map-wrap');
+        const cx = lonToX(centerLon, zoom), cy = latToY(centerLat, zoom);
+        return { x: lonToX(lon, zoom) - cx + wrap.clientWidth / 2, y: latToY(lat, zoom) - cy + wrap.clientHeight / 2 };
+      }
+
+      function screenToLatLon(sx, sy) {
+        const wrap = document.getElementById('map-wrap');
+        const cx = lonToX(centerLon, zoom), cy = latToY(centerLat, zoom);
+        const wx = cx + (sx - wrap.clientWidth / 2);
+        const wy = cy + (sy - wrap.clientHeight / 2);
+        return { lat: Math.max(-85, Math.min(85, yToLat(wy, zoom))), lon: Math.max(-180, Math.min(180, xToLon(wx, zoom))) };
+      }
+
+      function getTile(style, z, x, y) {
+        const maxT = Math.pow(2, z);
+        const tx = ((x % maxT) + maxT) % maxT;
+        if (y < 0 || y >= maxT) return null;
+        const key = `${style}/${z}/${tx}/${y}`;
+        if (tileCache.has(key)) return tileCache.get(key);
+        const entry = { status: 'loading', img: new Image() };
+        tileCache.set(key, entry);
+        entry.img.onload = () => { entry.status = 'loaded'; tileOnlineStatus = 'ok'; drawMap(); };
+        entry.img.onerror = () => { entry.status = 'error'; if (tileOnlineStatus !== 'ok') tileOnlineStatus = 'offline'; drawMap(); };
+        entry.img.src = `/api/maps/tile/${style}/${z}/${tx}/${y}`;
+        return entry;
+      }
+
+      function drawMap() {
+        const wrap = document.getElementById('map-wrap');
+        const w = wrap.clientWidth, h = wrap.clientHeight;
+        ctx.fillStyle = '#05140f';
+        ctx.fillRect(0, 0, w, h);
+
+        const z = Math.round(zoom);
+        const cx = lonToX(centerLon, z), cy = latToY(centerLat, z);
+        const startX = Math.floor((cx - w / 2) / TILE_SIZE);
+        const endX = Math.floor((cx + w / 2) / TILE_SIZE);
+        const startY = Math.floor((cy - h / 2) / TILE_SIZE);
+        const endY = Math.floor((cy + h / 2) / TILE_SIZE);
+
+        let loadedAny = false;
+        for (let tx = startX; tx <= endX; tx++) {
+          for (let ty = startY; ty <= endY; ty++) {
+            const dx = tx * TILE_SIZE - cx + w / 2;
+            const dy = ty * TILE_SIZE - cy + h / 2;
+            const t = getTile(tileStyle, z, tx, ty);
+            if (t && t.status === 'loaded') {
+              loadedAny = true;
+              ctx.drawImage(t.img, Math.round(dx), Math.round(dy), TILE_SIZE, TILE_SIZE);
+            } else {
+              ctx.strokeStyle = 'rgba(212, 175, 55, 0.12)';
+              ctx.lineWidth = 1;
+              ctx.strokeRect(Math.round(dx), Math.round(dy), TILE_SIZE, TILE_SIZE);
+              const tl = { lat: yToLat(ty * TILE_SIZE, z), lon: xToLon(tx * TILE_SIZE, z) };
+              ctx.fillStyle = 'rgba(127, 150, 139, 0.45)';
+              ctx.font = '10px monospace';
+              ctx.fillText(`z${z} ${tl.lat.toFixed(2)}°, ${tl.lon.toFixed(2)}°`, dx + 8, dy + 16);
+            }
+          }
+        }
+
+        if (!loadedAny && tileOnlineStatus === 'offline') {
+          ctx.fillStyle = 'rgba(6, 20, 15, 0.88)';
+          ctx.fillRect(14, 14, 460, 56);
+          ctx.strokeStyle = 'rgba(212, 175, 55, 0.45)';
+          ctx.strokeRect(14, 14, 460, 56);
+          ctx.fillStyle = '#e6c66d';
+          ctx.font = '600 12.5px sans-serif';
+          ctx.fillText(L('上游开放瓦片服务不可达或已开启严格离线模式（真实 WGS-84 经纬网）', 'Upstream tile server unreachable or Strict Offline Mode active (WGS-84 graticule)'), 24, 35);
+          ctx.fillStyle = '#bcc8c1';
+          ctx.font = '11.5px sans-serif';
+          ctx.fillText(L('联网后自动加载 OpenStreetMap 瓦片并缓存于本机，绝不伪造假地图。', 'Online mode loads & caches real OSM tiles locally. Zero fabricated cities or roads.'), 24, 54);
+        }
+
+        if (activeRoute && activeRoute.coordinates && activeRoute.coordinates.length > 1) {
+          ctx.beginPath();
+          activeRoute.coordinates.forEach(([lon, lat], i) => {
+            const p = latLonToScreen(lat, lon);
+            if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y);
+          });
+          ctx.strokeStyle = 'rgba(212, 175, 55, 0.35)'; ctx.lineWidth = 10; ctx.lineCap = 'round'; ctx.stroke();
+          ctx.strokeStyle = '#f5e2a8'; ctx.lineWidth = 4; ctx.stroke();
+        }
+
+        for (const r of searchResults) {
+          const p = latLonToScreen(r.lat, r.lon);
+          ctx.fillStyle = '#29c28b'; ctx.strokeStyle = '#06140f'; ctx.lineWidth = 2;
+          ctx.beginPath(); ctx.arc(p.x, p.y, 7, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        }
+
+        if (state && state.bookmarks) {
+          for (const bm of state.bookmarks) {
+            const p = latLonToScreen(bm.lat, bm.lon);
+            ctx.fillStyle = '#d4af37'; ctx.strokeStyle = '#06140f'; ctx.lineWidth = 2;
+            ctx.beginPath(); ctx.arc(p.x, p.y, 7, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+            ctx.fillStyle = '#f5e2a8'; ctx.font = '600 12px sans-serif';
+            ctx.fillText(bm.name, p.x + 10, p.y + 4);
+          }
+        }
+
+        if (measurePts.length) {
+          ctx.beginPath();
+          measurePts.forEach((pt, i) => {
+            const p = latLonToScreen(pt.lat, pt.lon);
+            if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y);
+          });
+          ctx.strokeStyle = '#4be3ae'; ctx.lineWidth = 2.5; ctx.setLineDash([6, 4]); ctx.stroke(); ctx.setLineDash([]);
+          let km = 0;
+          for (let i = 1; i < measurePts.length; i++) km += haversineKm(measurePts[i - 1].lat, measurePts[i - 1].lon, measurePts[i].lat, measurePts[i].lon);
+          const last = latLonToScreen(measurePts[measurePts.length - 1].lat, measurePts[measurePts.length - 1].lon);
+          ctx.fillStyle = '#4be3ae'; ctx.font = '700 13px monospace';
+          ctx.fillText(`${L('球面距', 'Geodesic')}: ${km.toFixed(2)} km`, last.x + 10, last.y - 8);
+        }
+      }
+
+      function renderSide() {
+        const body = document.getElementById('map-side-body');
+        if (sideTab === 'search') {
+          body.innerHTML = `
+            <div class="flex-row" style="margin-bottom:10px;">
+              <input class="input" id="geo-q" value="${JOVQO.escapeHtml(geoQueryVal)}" placeholder="${L('输入真实地名/地址 (OSM Nominatim)...', 'Search place or address (OSM Nominatim)...')}">
+              <button class="btn btn-gold btn-sm" id="btn-geo-go">${L('检索', 'Search')}</button>
+            </div>
+            ${searchErr ? `<div class="glass-subtle" style="padding:12px;border-color:rgba(217,83,95,0.45);color:#ff9ba2;font-size:12px;"><strong>${L('上游不可用或触发 1次/秒 限流（不返回假地点）：', 'Upstream unavailable or rate-limited (zero fake POIs):')}</strong><div style="margin-top:4px;">${JOVQO.escapeHtml(searchErr)}</div></div>` : ''}
+            <div class="flex-col" style="gap:7px;">
+              ${searchResults.map((r, i) => `
+                <div class="res-item" data-fly="${i}">
+                  <div style="font-size:12.5px;color:var(--gold-300);font-weight:600;">${JOVQO.escapeHtml(r.name)}</div>
+                  <div class="flex-between text-muted mono" style="font-size:11px;margin-top:5px;">
+                    <span>${r.lat.toFixed(5)}, ${r.lon.toFixed(5)}</span>
+                    <button class="btn btn-glass btn-sm" data-setto="${i}">${L('设为终点', 'Set Dest')}</button>
+                  </div>
+                </div>
+              `).join('')}
+              ${!searchResults.length && !searchErr ? `<div class="text-muted" style="font-size:12px;padding:14px 4px;">${L('输入地名（如「上海外滩」「Tokyo Tower」）调用真实 Nominatim 开放检索（遵守 ≤1次/秒 政策）。', 'Search places (e.g. "Tokyo Tower", "Shanghai Bund") via real OSM Nominatim (enforces ≤1 req/s).')}</div>` : ''}
+            </div>
+          `;
+          body.querySelector('#geo-q').oninput = (e) => { geoQueryVal = e.target.value; };
+          const runGeo = async () => {
+            const q = geoQueryVal.trim(); if (!q) return;
+            searchErr = ''; body.querySelector('#btn-geo-go').disabled = true;
+            try {
+              const r = await JOVQO.api(`/api/maps/search?q=${encodeURIComponent(q)}`);
+              searchResults = r.results || [];
+              if (r.quotas) state.quotas = r.quotas;
+              if (searchResults.length) { centerLat = searchResults[0].lat; centerLon = searchResults[0].lon; zoom = 13; }
+              renderChrome(); renderSide(); drawMap();
+            } catch (e) { searchErr = e.message; searchResults = []; renderSide(); }
+          };
+          body.querySelector('#btn-geo-go').onclick = runGeo;
+          body.querySelector('#geo-q').onkeydown = (e) => { if (e.key === 'Enter') runGeo(); };
+          body.querySelectorAll('[data-fly]').forEach((el) => {
+            el.onclick = (e) => {
+              if (e.target.dataset.setto !== undefined) return;
+              const r = searchResults[Number(el.dataset.fly)];
+              centerLat = r.lat; centerLon = r.lon; zoom = 14; drawMap();
+            };
+          });
+          body.querySelectorAll('[data-setto]').forEach((b) => {
+            b.onclick = () => {
+              const r = searchResults[Number(b.dataset.setto)];
+              routeTo = { lat: r.lat, lon: r.lon }; sideTab = 'route'; renderChrome(); renderSide();
+            };
+          });
+          return;
+        }
+
+        if (sideTab === 'route') {
+          const profs = [
+            { k: 'driving', l: L('驾车', 'Driving') },
+            { k: 'cycling', l: L('骑行', 'Cycling') },
+            { k: 'foot', l: L('步行', 'Walking') }
+          ];
+          body.innerHTML = `
+            <div class="form-group"><label class="form-label">${L('起点经纬度 (lat, lon)', 'Origin (lat, lon)')}</label><input class="input mono" id="rt-from" value="${routeFrom.lat}, ${routeFrom.lon}"></div>
+            <div class="form-group"><label class="form-label">${L('终点经纬度 (lat, lon)', 'Destination (lat, lon)')}</label><input class="input mono" id="rt-to" value="${routeTo.lat}, ${routeTo.lon}"></div>
+            <div class="flex-row" style="margin-bottom:10px;">
+              ${profs.map((m) => `<button class="btn ${routeProfile===m.k?'btn-gold':'btn-glass'} btn-sm" style="flex:1;" data-prof="${m.k}">${m.l}</button>`).join('')}
+            </div>
+            <button class="btn btn-gold" id="btn-calc-rt" style="width:100%;margin-bottom:12px;">${L('请求 OSRM 真实道路规划', 'Calculate OSRM Route')}</button>
+            ${routeErr ? `<div class="glass-subtle" style="padding:12px;border-color:rgba(217,83,95,0.45);color:#ff9ba2;font-size:12px;"><strong>${L('OSRM 不可用或限流（不生成假路线）：', 'OSRM unavailable or rate-limited (zero fake routes):')}</strong><div style="margin-top:4px;">${JOVQO.escapeHtml(routeErr)}</div></div>` : ''}
+            ${activeRoute ? `
+              <div class="glass-subtle" style="padding:12px;margin-bottom:10px;">
+                <div class="flex-between"><strong class="text-gold" style="font-size:18px;">${activeRoute.durationMin} ${L('分钟', 'min')}</strong><span class="mono text-jade">${activeRoute.distanceKm} km</span></div>
+                <div class="text-muted" style="font-size:11px;margin-top:3px;">${L('来源：OSRM Public Demo 真实道路路网', 'Source: OSRM Public Demo Road Graph')}</div>
+              </div>
+              <div class="flex-col" style="gap:6px;">
+                ${activeRoute.steps.slice(0, 20).map((s, i) => `<div class="glass-subtle" style="padding:8px 10px;font-size:12px;"><span class="badge badge-gold mono">${i+1}</span> ${JOVQO.escapeHtml(s.name)} (${s.distanceM}m)</div>`).join('')}
+              </div>
+            ` : ''}
+          `;
+          body.querySelectorAll('[data-prof]').forEach((b) => { b.onclick = () => { routeProfile = b.dataset.prof; renderSide(); }; });
+          body.querySelector('#btn-calc-rt').onclick = async () => {
+            const [fla, flo] = body.querySelector('#rt-from').value.split(',').map((x) => Number(x.trim()));
+            const [tla, tlo] = body.querySelector('#rt-to').value.split(',').map((x) => Number(x.trim()));
+            routeFrom = { lat: fla, lon: flo }; routeTo = { lat: tla, lon: tlo };
+            routeErr = ''; activeRoute = null;
+            try {
+              const r = await JOVQO.api(`/api/maps/route?fromLat=${fla}&fromLon=${flo}&toLat=${tla}&toLon=${tlo}&profile=${routeProfile}`);
+              activeRoute = r; if (r.quotas) state.quotas = r.quotas;
+              centerLat = (fla + tla) / 2; centerLon = (flo + tlo) / 2;
+              renderChrome(); renderSide(); drawMap();
+              JOVQO.toast(L(`OSRM 真实规划完成：${r.distanceKm} km`, `OSRM route ready: ${r.distanceKm} km`), 'success');
+            } catch (e) { routeErr = e.message; renderSide(); }
+          };
+          return;
+        }
+
+        if (sideTab === 'saved') {
+          body.innerHTML = state.bookmarks.length === 0
+            ? `<div class="text-muted" style="padding:20px;text-align:center;font-size:12.5px;">${L('暂无收藏坐标（零预置假地点）。点击地图右上角「点地图收藏坐标」即可添加真实 WGS-84 标注。', 'No bookmarks yet (zero fake POIs). Click "Pin Coordinates" on the map to add real WGS-84 pins.')}</div>`
+            : `<div class="flex-col" style="gap:8px;">${state.bookmarks.map((b) => `
+                <div class="glass-subtle" style="padding:10px 12px;">
+                  <div class="flex-between">
+                    <strong class="text-gold" style="cursor:pointer;" data-gobs="${b.lat},${b.lon}">${JOVQO.escapeHtml(b.name)}</strong>
+                    <button class="btn btn-danger btn-sm" data-delbm="${b.id}">${L('删', 'Del')}</button>
+                  </div>
+                  <div class="mono text-muted" style="font-size:11px;margin-top:3px;">${b.lat}, ${b.lon}</div>
+                  ${b.note ? `<div class="text-muted" style="font-size:12px;margin-top:3px;">${JOVQO.escapeHtml(b.note)}</div>` : ''}
+                </div>
+              `).join('')}</div>`;
+          body.querySelectorAll('[data-gobs]').forEach((el) => {
+            el.onclick = () => { const [la, lo] = el.dataset.gobs.split(',').map(Number); centerLat = la; centerLon = lo; zoom = 14; drawMap(); };
+          });
+          body.querySelectorAll('[data-delbm]').forEach((b) => {
+            b.onclick = async () => {
+              const r = await JOVQO.api(`/api/maps/bookmarks/${b.dataset.delbm}`, { method: 'DELETE' });
+              state.bookmarks = r.bookmarks; renderSide(); drawMap();
+            };
+          });
+          return;
+        }
+
+        if (sideTab === 'cache') {
+          body.innerHTML = `
+            <div class="glass-subtle" style="padding:14px;">
+              <div class="kpi-label">${L('本机磁盘真实缓存瓦片数', 'Locally Cached Tiles')}</div>
+              <div class="kpi-value" style="font-size:22px;margin:4px 0;">${state.cache.count} ${L('张', 'tiles')}</div>
+              <div class="mono text-muted" style="font-size:12px;">${L('占用空间：', 'Disk Used: ')}${JOVQO.formatBytes(state.cache.bytes)} (data/map-tiles/)</div>
+              <p class="text-muted" style="font-size:12px;margin:10px 0;">${L('已访问过的开放地图瓦片自动缓存于本机磁盘，遵守 OSM 缓存复用规范，断网后已浏览区域仍可查看。', 'Visited open tiles are cached locally per OSM tile reuse policy, allowing offline replay of browsed areas.')}</p>
+              <button class="btn btn-danger btn-sm" id="btn-clear-cache">${L('清理本地瓦片缓存', 'Clear Tile Cache')}</button>
+            </div>
+          `;
+          body.querySelector('#btn-clear-cache').onclick = async () => {
+            const r = await JOVQO.api('/api/maps/cache', { method: 'DELETE' });
+            state.cache = r.cache; tileCache.clear();
+            JOVQO.toast(L('已清理本地瓦片缓存', 'Tile cache cleared'), 'info');
+            renderSide(); drawMap();
+          };
+        }
+      }
+
+      canvas.addEventListener('mousedown', (e) => {
+        const rect = canvas.getBoundingClientRect();
+        const ll = screenToLatLon(e.clientX - rect.left, e.clientY - rect.top);
+        if (measureMode) { measurePts.push(ll); drawMap(); return; }
+        if (pinMode) {
+          pinMode = false; document.getElementById('btn-pin').classList.remove('btn-gold');
+          JOVQO.openModal({
+            title: L('保存真实 WGS-84 坐标标注', 'Save Real WGS-84 Bookmark'),
+            bodyHtml: `
+              <div class="form-group"><label class="form-label">${L('标注名称', 'Label')}</label><input class="input" id="p-n" placeholder="${L('地点名称', 'Place name')}"></div>
+              <div class="form-group"><label class="form-label">${L('WGS-84 坐标', 'WGS-84 Coordinates')}</label><input class="input mono" readonly value="${ll.lat.toFixed(6)}, ${ll.lon.toFixed(6)}"></div>
+              <div class="form-group"><label class="form-label">${L('备注', 'Notes')}</label><input class="input" id="p-m"></div>
+              <div class="flex-row" style="justify-content:flex-end;"><button class="btn btn-gold" id="p-ok">${L('保存', 'Save')}</button></div>
+            `,
+            onMount(b) {
+              b.querySelector('#p-ok').onclick = async () => {
+                const r = await JOVQO.api('/api/maps/bookmarks', { method: 'POST', body: { name: b.querySelector('#p-n').value.trim() || L('自定义坐标', 'Custom Pin'), lat: ll.lat, lon: ll.lon, note: b.querySelector('#p-m').value } });
+                state.bookmarks = r.bookmarks; JOVQO.closeModal(); JOVQO.toast(L('坐标标注已保存', 'Bookmark saved'), 'success'); renderSide(); drawMap();
+              };
+            }
+          });
+          return;
+        }
+        dragging = true; dragLast = { x: e.clientX, y: e.clientY };
+      });
+
+      window.addEventListener('mousemove', (e) => {
+        const rect = canvas.getBoundingClientRect();
+        if (e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom) {
+          const ll = screenToLatLon(e.clientX - rect.left, e.clientY - rect.top);
+          document.getElementById('coord-hud').textContent = `WGS-84: ${ll.lat.toFixed(5)}°N, ${ll.lon.toFixed(5)}°E · Zoom ${zoom} · © OpenStreetMap contributors`;
+        }
+        if (!dragging) return;
+        const dx = e.clientX - dragLast.x, dy = e.clientY - dragLast.y;
+        dragLast = { x: e.clientX, y: e.clientY };
+        const cx = lonToX(centerLon, zoom) - dx, cy = latToY(centerLat, zoom) - dy;
+        centerLon = Math.max(-180, Math.min(180, xToLon(cx, zoom)));
+        centerLat = Math.max(-85, Math.min(85, yToLat(cy, zoom)));
+        drawMap();
+      });
+      window.addEventListener('mouseup', () => { dragging = false; });
+
+      canvas.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        zoom = Math.max(2, Math.min(17, zoom + (e.deltaY < 0 ? 1 : -1)));
+        drawMap();
+      }, { passive: false });
+
+      document.getElementById('tile-style').onchange = (e) => { tileStyle = e.target.value; drawMap(); };
+      document.getElementById('btn-zin').onclick = () => { zoom = Math.min(17, zoom + 1); drawMap(); };
+      document.getElementById('btn-zout').onclick = () => { zoom = Math.max(2, zoom - 1); drawMap(); };
+      document.getElementById('btn-reset').onclick = () => { centerLat = 35.86; centerLon = 104.19; zoom = 4; drawMap(); };
+      document.getElementById('btn-measure').onclick = (e) => {
+        measureMode = !measureMode; if (!measureMode) measurePts = [];
+        e.target.classList.toggle('btn-gold', measureMode); renderChrome(); drawMap();
+      };
+      document.getElementById('btn-pin').onclick = (e) => {
+        pinMode = !pinMode; e.target.classList.toggle('btn-gold', pinMode);
+        if (pinMode) JOVQO.toast(L('点击地图任意位置保存真实 WGS-84 坐标', 'Click anywhere on the map to pin WGS-84 coordinates'));
+      };
+      document.getElementById('btn-export-geo').onclick = () => {
+        const features = (state.bookmarks || []).map((b) => ({
+          type: 'Feature', properties: { name: b.name, note: b.note }, geometry: { type: 'Point', coordinates: [b.lon, b.lat] }
+        }));
+        if (activeRoute && activeRoute.coordinates) {
+          features.push({ type: 'Feature', properties: { distanceKm: activeRoute.distanceKm, durationMin: activeRoute.durationMin, source: 'OSRM' }, geometry: { type: 'LineString', coordinates: activeRoute.coordinates } });
+        }
+        JOVQO.downloadFile('jovqo-maps-export.geojson', JSON.stringify({ type: 'FeatureCollection', features }, null, 2), 'application/geo+json');
+        JOVQO.toast(L(`已导出真实 GeoJSON（共 ${features.length} 个要素）`, `Exported real GeoJSON (${features.length} features)`), 'success');
+      };
+
+      window.addEventListener('resize', resize);
+      window.addEventListener('jovqo-lang-change', () => { if (state) { renderChrome(); renderSide(); drawMap(); } });
+      window.addEventListener('jovqo-privacy-change', () => { renderTop(); tileCache.clear(); drawMap(); });
+
+      JOVQO.api('/api/maps/state').then((data) => {
+        state = data; renderChrome(); renderSide(); resize();
+      });
+    })();
+  </script>
+</body>
+</html>

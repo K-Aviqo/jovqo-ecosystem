@@ -1,0 +1,27 @@
+{
+  "name": "jovqo-ecosystem",
+  "version": "1.0.1",
+  "description": "JOVQO 生态系统客户端套件（驱动工具、音乐、视频、云盘、邮箱、地图）— 深松绿+金 · 零遥测免费 · 真实开放数据接入",
+  "author": "JOVQO",
+  "license": "MIT",
+  "main": "server/index.js",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "start": "node server/index.js",
+    "build": "node scripts/build-packages.js",
+    "test": "node scripts/test-e2e.js"
+  },
+  "keywords": [
+    "jovqo",
+    "ecosystem",
+    "zero-telemetry",
+    "driver",
+    "music",
+    "video",
+    "cloud",
+    "mail",
+    "maps"
+  ]
+}
