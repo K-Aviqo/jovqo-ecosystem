@@ -4,9 +4,29 @@
  * Author: JOVQO
  *
  * Flow (JOVQO product standard, no exceptions):
- *   checkLatest()      -> GitHub Releases latest; reports update/latest/no_release/error.
- *                         A release without a matching .sha256 asset is REFUSED here
- *                         (status:'error', reason:'missing_sha256'), never offered.
+ *   checkLatest()      -> latest GitHub Release WITHOUT the REST API (the
+ *                         unauthenticated API rate limit, 60 req/hour/IP,
+ *                         made checks fail with HTTP 403); reports
+ *                         update/latest/no_release/error. Order:
+ *                         (a) GET github.com/<repo>/releases/latest without
+ *                         following the redirect — the Location header
+ *                         carries .../releases/tag/vX.Y.Z;
+ *                         (b) if that fails, the releases.atom feed via
+ *                         mirror prefixes (mirrors do not preserve the
+ *                         /latest redirect, so they are never used for it);
+ *                         (c) releases.atom direct as the last resort.
+ *                         The asset name is built from
+ *                         opts.assetNameTemplate (default
+ *                         '{repoName}-windows-v{version}.zip', the CI naming
+ *                         convention) and download/.sha256 URLs are the
+ *                         standard .../releases/download/<tag>/<asset>
+ *                         [.sha256]. The .sha256 is not probed at check
+ *                         time; downloadVerified fetches it first and
+ *                         refuses before downloading anything if it cannot
+ *                         be fetched or does not verify.
+ *                         opts.apiBase (dummy/test servers only) switches
+ *                         to the legacy Releases-JSON parsing path;
+ *                         production callers never set it.
  *   downloadVerified() -> downloads the asset + its .sha256 file, verifies SHA-256.
  *                         Checksum mismatch deletes the download and returns null.
  *   applyUpdate()      -> refuses unless called with confirmed:true (the user must
@@ -32,11 +52,13 @@
  *   the updater script after exit, so no 'done' is claimed before it runs.
  *
  * Mirror fallback (mainland China, no VPN needed):
- *   GitHub is often slow/blocked and the unauthenticated API rate limit
- *   (60 req/hour/IP) makes direct checks fail with HTTP 403. Every GitHub
- *   URL (github.com / api.github.com only) is therefore tried in order:
+ *   GitHub is often slow/blocked. github.com URLs (the atom feed, the
+ *   asset and its .sha256) are therefore tried in order:
  *   direct -> gh-proxy.com -> gh-proxy.org -> ghfast.top, by prefixing the
- *   full original URL. Check attempts use a short hard timeout (~8s);
+ *   full original URL — except checkLatest's /releases/latest redirect
+ *   probe, which is direct-only (mirrors break that redirect) and falls
+ *   back to mirrored atom, then direct atom. Check attempts use a short
+ *   hard timeout (~8s);
  *   network errors, timeouts and HTTP 403/429/5xx (and 404, unless every
  *   source 404s) fall through to the next source. Downloads restart from
  *   byte 0 on the next source after a failure/interruption (progress
@@ -47,12 +69,12 @@
  *
  * Security notes:
  *   - Mirrors are transport only; verification is NOT relaxed. The .sha256
- *     file is fetched through the same fallback chain, and when the
- *     Release API asset carries a digest (sha256:<hex>, surfaced as
- *     update.expectedSha256) BOTH the .sha256 content and the downloaded
- *     file must match that digest. Without a digest the same-name .sha256
- *     must still verify. Any mismatch deletes the download and refuses;
- *     no checksum means no update, mirror or not.
+ *     file is fetched through the same fallback chain and must match the
+ *     downloaded file. (Legacy apiBase path only: when the Release JSON
+ *     asset carries a digest, sha256:<hex>, surfaced as
+ *     update.expectedSha256, BOTH the .sha256 content and the downloaded
+ *     file must match that digest too.) Any mismatch deletes the download
+ *     and refuses; no checksum means no update, mirror or not.
  *   - Only https URLs are fetched, except http on loopback (127.0.0.1/localhost/::1)
  *     so local dummy/test servers work. opts.allowHttp=true overrides (tests only).
  *   - Callers must not let a renderer/client supply download URLs: re-run
@@ -66,7 +88,8 @@ const https = require('https');
 const http = require('http');
 const { spawn } = require('child_process');
 
-const DEFAULT_API_BASE = 'https://api.github.com';
+const DEFAULT_GITHUB_BASE = 'https://github.com';
+const DEFAULT_ASSET_NAME_TEMPLATE = '{repoName}-windows-v{version}.zip';
 const DEFAULT_TIMEOUT_MS = 30000;
 const MAX_JSON_BYTES = 5 * 1024 * 1024;
 const MAX_SHA_BYTES = 64 * 1024;
@@ -74,8 +97,8 @@ const MAX_REDIRECTS = 5;
 const STAGES = ['checking', 'downloading', 'verifying', 'backing-up', 'installing', 'done'];
 const PROGRESS_INTERVAL_MS = 100;
 // Mirror prefixes, tried in this order after a direct attempt. A prefix is
-// prepended to the full original https://github.com/... or
-// https://api.github.com/... URL. ghfast.top is kept as a last resort
+// prepended to the full original https://github.com/... URL. ghfast.top is
+// kept as a last resort
 // (commonly reachable from mainland China even when unreachable elsewhere).
 const MIRROR_PREFIXES = [
   'https://gh-proxy.com/',
@@ -87,7 +110,7 @@ const CHECK_TIMEOUT_MS = 8000; // hard per-source deadline for check/.sha256
 /**
  * Ordered candidate URLs for one original URL:
  * [{source:'direct', url}, {source:'gh-proxy.com', url:prefix+url}, ...].
- * Only github.com / api.github.com URLs get mirror prefixes (an already
+ * Only github.com URLs get mirror prefixes (an already
  * prefixed or third-party URL is fetched as-is, never double-prefixed).
  * opts.mirrorPrefixes (array) replaces the default list and applies to the
  * URL as given — the test/custom-mirror override. opts.noMirrors disables.
@@ -99,7 +122,7 @@ function buildSourceUrls(urlStr, opts = {}) {
   if (!custom) {
     let host = '';
     try { host = new URL(direct.url).hostname.toLowerCase(); } catch (_) { return [direct]; }
-    if (host !== 'github.com' && host !== 'api.github.com') return [direct];
+    if (host !== 'github.com') return [direct];
   }
   const prefixes = custom || MIRROR_PREFIXES;
   const out = [direct];
@@ -331,7 +354,8 @@ function httpGet(urlStr, opts = {}, destPath = null, redirectCount = 0) {
     }, (res) => {
       resRef = res;
       const status = res.statusCode || 0;
-      if ([301, 302, 303, 307, 308].includes(status) && res.headers.location) {
+      if (!opts.noFollowRedirect
+        && [301, 302, 303, 307, 308].includes(status) && res.headers.location) {
         res.resume();
         if (redirectCount >= MAX_REDIRECTS) return fail(new Error('Too many redirects'));
         const next = new URL(res.headers.location, u).toString();
@@ -409,15 +433,32 @@ function pickShaAsset(assets, assetName) {
 
 /**
  * checkLatest(currentVersion, repo, opts)
- * repo: 'owner/name'. opts: {apiBase, assetPattern, timeoutMs, checkTimeoutMs,
+ * repo: 'owner/name'. opts: {assetNameTemplate, githubBase, apiBase,
+ *   assetPattern (legacy apiBase path only), timeoutMs, checkTimeoutMs,
  *   mirrorPrefixes, noMirrors, userAgent, allowHttp, signal, onProgress}
- * Tries direct GitHub, then each mirror prefix (see header). Returns one of:
- *   {status:'update', currentVersion, repo, source, update:{version, tag, notes,
- *      downloadUrl, sha256Url, assetName, sha256Name, expectedSha256, source,
- *      publishedAt, htmlUrl}}
+ *
+ * Default path never touches the GitHub REST API (unauthenticated rate
+ * limit): (a) direct GET <githubBase>/<repo>/releases/latest without
+ * following the redirect, tag parsed from Location; (b) releases.atom via
+ * each mirror prefix; (c) releases.atom direct. Asset/.sha256 URLs are
+ * built from the tag + assetNameTemplate (placeholders {repoName},
+ * {owner}, {version}, {tag}; default DEFAULT_ASSET_NAME_TEMPLATE).
+ * opts.githubBase overrides https://github.com (dummy/test servers).
+ * opts.apiBase (dummy/test servers only) selects the legacy
+ * Releases-JSON path instead; production callers never set it.
+ *
+ * Returns one of:
+ *   {status:'update', currentVersion, repo, source, update:{version, tag,
+ *      name, notes, downloadUrl, sha256Url, assetName, sha256Name, size,
+ *      expectedSha256, source, publishedAt, htmlUrl}}
+ *      (notes/publishedAt come from the atom entry when that path was
+ *      used, notes:'' on the redirect path; expectedSha256 is null except
+ *      on the legacy apiBase path — the .sha256 file check in
+ *      downloadVerified is mandatory either way)
  *   {status:'latest', currentVersion, repo, latestVersion, source}
  *   {status:'no_release', currentVersion, repo, reason, message, messageEn}
- *      (only when every source 404s, or the release has no usable tag)
+ *      (only when every source 404s / reports no stable release, or the
+ *      legacy JSON release has no usable tag)
  *   {status:'error', currentVersion, repo, reason, message, messageEn,
  *      attempts:[{source, status|error}], ...} when every source fails
  * Never throws for network/HTTP problems; never invents a version.
@@ -446,38 +487,22 @@ async function checkLatestInner(currentVersion, repo, opts = {}) {
     return { ...base, status: 'error', reason: 'bad_repo',
       message: `仓库名无效: ${base.repo}`, messageEn: `Invalid repository: ${base.repo}` };
   }
-  const apiBase = (opts.apiBase || DEFAULT_API_BASE).replace(/\/+$/, '');
-  const url = `${apiBase}/repos/${base.repo}/releases/latest`;
-  const sources = buildSourceUrls(url, opts);
-  const attempts = [];
-  for (const { source, url: sourceUrl } of sources) {
-    let res;
-    try {
-      res = await httpGetWithDeadline(sourceUrl,
-        { ...opts, accept: 'application/vnd.github+json' }, checkTimeoutMs(opts));
-    } catch (err) {
-      if (isAbortError(err) || (opts.signal && opts.signal.aborted)) {
-        return { ...base, status: 'error', reason: 'cancelled', source,
-          message: '已取消检查更新。', messageEn: 'Update check cancelled.' };
-      }
-      // Network error / timeout: fall through to the next mirror.
-      attempts.push({ source, error: err.message });
-      continue;
-    }
-    if (res.status < 200 || res.status >= 300) {
-      // 403/429 (rate limit), 5xx, and 404 all try the next source; only
-      // when EVERY source answers 404 is it truly "no release".
-      attempts.push({ source, status: res.status });
-      continue;
-    }
-    let rel;
-    try { rel = JSON.parse(res.body.toString('utf8')); } catch (_) {
-      // A mirror answering 200 with garbage must not end the check.
-      attempts.push({ source, error: 'unparseable response' });
-      continue;
-    }
-    return processRelease(rel, base, opts, source);
-  }
+  // Legacy Releases-JSON path, dummy/test servers only (see header).
+  if (opts.apiBase) return checkLatestViaApi(base, opts);
+  return checkLatestViaWeb(base, opts);
+}
+
+function githubBaseOf(opts) {
+  return String((opts && opts.githubBase) || DEFAULT_GITHUB_BASE).replace(/\/+$/, '');
+}
+
+function cancelledCheck(base, source) {
+  return { ...base, status: 'error', reason: 'cancelled', source,
+    message: '已取消检查更新。', messageEn: 'Update check cancelled.' };
+}
+
+/** Shared tail: every source failed. All-404 means truly no release. */
+function checkFailure(base, attempts) {
   if (attempts.length && attempts.every((a) => a.status === 404)) {
     return { ...base, status: 'no_release', reason: 'not_found', source: null, attempts,
       message: '暂无已发布的版本。', messageEn: 'No published release yet.' };
@@ -495,6 +520,246 @@ async function checkLatestInner(currentVersion, repo, opts = {}) {
     messageEn: allRateLimited
       ? `Update service rate-limited; try again later. (${summary})`
       : `Update check failed on every source. (${summary})` };
+}
+
+/** Tag from a /releases/latest redirect Location, else null. */
+function tagFromReleaseLocation(location, baseUrl) {
+  let pathname;
+  try { pathname = new URL(location, baseUrl).pathname; } catch (_) { return null; }
+  const m = pathname.match(/\/releases\/tag\/([^/]+)\/?$/);
+  if (!m) return null;
+  try { return decodeURIComponent(m[1]); } catch (_) { return m[1]; }
+}
+
+function decodeXmlEntities(text) {
+  const codePoint = (n) => (n >= 0 && n <= 0x10FFFF ? String.fromCodePoint(n) : '');
+  return String(text || '')
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, h) => codePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d) => codePoint(Number(d)))
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"').replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+/** Atom <content type="html"> (entity-escaped HTML) -> plain-text notes.
+ *  Entities are decoded twice: once for the XML escaping of the HTML,
+ *  once for HTML entities inside the text itself (&amp; -> &). */
+function stripHtmlToText(html) {
+  const text = decodeXmlEntities(html)
+    .replace(/<\s*br\s*\/?>/gi, '\n')
+    .replace(/<\/\s*(p|li|h[1-6]|div|tr)\s*>/gi, '\n')
+    .replace(/<[^>]*>/g, '');
+  return decodeXmlEntities(text)
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * Parse a GitHub releases.atom feed. Returns null when the body is not a
+ * feed at all (e.g. a mirror error page), {tag:null, entryCount} when the
+ * feed carries no stable release, else {tag, version, name, notes,
+ * publishedAt, entryCount} for the newest stable entry. Prerelease and
+ * unparseable tags are skipped, matching /releases/latest semantics.
+ */
+function parseReleaseAtom(xml) {
+  const text = String(xml || '');
+  if (!/<feed[\s>]/i.test(text)) return null;
+  const entries = text.match(/<entry[\s>][\s\S]*?<\/entry>/gi) || [];
+  for (const entry of entries) {
+    const tagMatch = entry.match(/\/releases\/tag\/([^"'\s<>/]+)/);
+    if (!tagMatch) continue;
+    let tag = tagMatch[1];
+    try { tag = decodeURIComponent(tag); } catch (_) { /* keep raw */ }
+    tag = decodeXmlEntities(tag);
+    const version = tag.replace(/^v/i, '');
+    const parsed = parseVersion(version);
+    if (!parsed || parsed.prerelease) continue;
+    const titleM = entry.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    const contentM = entry.match(/<content[^>]*>([\s\S]*?)<\/content>/i);
+    const updatedM = entry.match(/<updated>([\s\S]*?)<\/updated>/i)
+      || entry.match(/<published>([\s\S]*?)<\/published>/i);
+    return {
+      tag, version,
+      name: titleM ? stripHtmlToText(titleM[1]) : tag,
+      notes: contentM ? stripHtmlToText(contentM[1]) : '',
+      publishedAt: updatedM ? decodeXmlEntities(updatedM[1]).trim() : null,
+      entryCount: entries.length
+    };
+  }
+  return { tag: null, entryCount: entries.length };
+}
+
+/** Asset file name from the caller's template ({repoName}/{owner}/
+ *  {version}/{tag}); unknown placeholders are left in place so the
+ *  caller-side validation in processTagRelease can refuse them. */
+function buildAssetName(template, repo, version, tag) {
+  const parts = String(repo || '').split('/');
+  return String(template || DEFAULT_ASSET_NAME_TEMPLATE)
+    .replace(/\{repoName\}/g, parts[1] || '')
+    .replace(/\{owner\}/g, parts[0] || '')
+    .replace(/\{version\}/g, String(version || ''))
+    .replace(/\{tag\}/g, String(tag || ''));
+}
+
+/** Turn a resolved latest tag (+ optional atom notes) into a check result,
+ *  building the conventional download/.sha256 URLs. `source` names which
+ *  transport (direct redirect / mirror atom / direct atom) delivered it. */
+function processTagRelease(info, base, opts, source) {
+  const latestVersion = info.version;
+  if (compareVersions(latestVersion, base.currentVersion) <= 0) {
+    return { ...base, status: 'latest', latestVersion, source,
+      message: '已是最新版本。', messageEn: 'You are on the latest version.' };
+  }
+  const assetName = buildAssetName(opts.assetNameTemplate, base.repo, latestVersion, info.tag);
+  if (!assetName || /[/\\]/.test(assetName) || /\{[^}]*\}/.test(assetName)) {
+    return { ...base, status: 'error', reason: 'bad_asset_template', latestVersion, source,
+      message: `更新包文件名模板无效: ${opts.assetNameTemplate}`,
+      messageEn: `Invalid asset name template: ${opts.assetNameTemplate}` };
+  }
+  const githubBase = githubBaseOf(opts);
+  const downloadUrl = `${githubBase}/${base.repo}/releases/download/`
+    + `${encodeURIComponent(info.tag)}/${encodeURIComponent(assetName)}`;
+  return {
+    ...base,
+    status: 'update',
+    source,
+    update: {
+      version: latestVersion,
+      tag: info.tag,
+      name: info.name || info.tag,
+      notes: info.notes || '',
+      downloadUrl,
+      sha256Url: `${downloadUrl}.sha256`,
+      assetName,
+      sha256Name: `${assetName}.sha256`,
+      size: null,
+      // No API digest on this path; downloadVerified still requires the
+      // same-name .sha256 file to verify before anything is installed.
+      expectedSha256: null,
+      source,
+      publishedAt: info.publishedAt || null,
+      htmlUrl: `${githubBase}/${base.repo}/releases/tag/${encodeURIComponent(info.tag)}`
+    }
+  };
+}
+
+/** Default check: direct /releases/latest redirect, then mirrored
+ *  releases.atom, then direct releases.atom. No REST API, no rate limit. */
+async function checkLatestViaWeb(base, opts) {
+  const githubBase = githubBaseOf(opts);
+  const attempts = [];
+
+  // (a) Direct redirect probe. Mirrors are never used here: they do not
+  // preserve the /releases/latest -> /releases/tag/<tag> redirect.
+  const latestUrl = `${githubBase}/${base.repo}/releases/latest`;
+  try {
+    const res = await httpGetWithDeadline(latestUrl,
+      { ...opts, accept: 'text/html', noFollowRedirect: true }, checkTimeoutMs(opts));
+    const location = res.headers && res.headers.location;
+    if ([301, 302, 303, 307, 308].includes(res.status) && location) {
+      const tag = tagFromReleaseLocation(location, latestUrl);
+      const version = tag ? tag.replace(/^v/i, '') : '';
+      const parsed = tag ? parseVersion(version) : null;
+      if (tag && parsed && !parsed.prerelease) {
+        return processTagRelease(
+          { tag, version, name: tag, notes: '', publishedAt: null }, base, opts, 'direct');
+      }
+      if (tag && !parsed) {
+        // Direct GitHub is authoritative: a latest tag we cannot parse
+        // will not become parseable via a mirror.
+        return { ...base, status: 'error', reason: 'bad_version', latestVersion: version,
+          source: 'direct',
+          message: `发布版本号无法识别: ${tag}`,
+          messageEn: `Unrecognized release version: ${tag}` };
+      }
+      attempts.push({ source: 'direct',
+        error: tag ? `latest tag is a prerelease: ${tag}` : `unexpected redirect: ${location}` });
+    } else if (res.status >= 200 && res.status < 300) {
+      attempts.push({ source: 'direct', status: res.status, error: 'no redirect from releases/latest' });
+    } else {
+      // 404 (no release / no repo), 403/429, 5xx: try the atom sources;
+      // only when EVERY source 404s is it truly "no release".
+      attempts.push({ source: 'direct', status: res.status });
+    }
+  } catch (err) {
+    if (isAbortError(err) || (opts.signal && opts.signal.aborted)) {
+      return cancelledCheck(base, 'direct');
+    }
+    attempts.push({ source: 'direct', error: err.message });
+  }
+
+  // (b) Mirrored atom, then (c) direct atom.
+  const atomUrl = `${githubBase}/${base.repo}/releases.atom`;
+  const atomSources = buildSourceUrls(atomUrl, opts);
+  const ordered = [...atomSources.slice(1), { ...atomSources[0], source: 'direct-atom' }];
+  for (const { source, url: sourceUrl } of ordered) {
+    let res;
+    try {
+      res = await httpGetWithDeadline(sourceUrl,
+        { ...opts, accept: 'application/atom+xml, application/xml, text/xml' },
+        checkTimeoutMs(opts));
+    } catch (err) {
+      if (isAbortError(err) || (opts.signal && opts.signal.aborted)) {
+        return cancelledCheck(base, source);
+      }
+      attempts.push({ source, error: err.message });
+      continue;
+    }
+    if (res.status < 200 || res.status >= 300) {
+      attempts.push({ source, status: res.status });
+      continue;
+    }
+    const parsed = parseReleaseAtom(res.body.toString('utf8'));
+    if (!parsed) {
+      // A mirror answering 200 with garbage must not end the check.
+      attempts.push({ source, error: 'unparseable response' });
+      continue;
+    }
+    if (!parsed.tag) {
+      // A real feed with no stable release: counts as a 404 for the
+      // all-sources no_release decision, but a later source may still
+      // know a release this one does not, so keep trying.
+      attempts.push({ source, status: 404 });
+      continue;
+    }
+    return processTagRelease(parsed, base, opts, source);
+  }
+  return checkFailure(base, attempts);
+}
+
+/** Legacy Releases-JSON check for dummy/test servers (opts.apiBase).
+ *  Production callers never set apiBase; see checkLatestViaWeb. */
+async function checkLatestViaApi(base, opts) {
+  const apiBase = String(opts.apiBase).replace(/\/+$/, '');
+  const url = `${apiBase}/repos/${base.repo}/releases/latest`;
+  const sources = buildSourceUrls(url, opts);
+  const attempts = [];
+  for (const { source, url: sourceUrl } of sources) {
+    let res;
+    try {
+      res = await httpGetWithDeadline(sourceUrl,
+        { ...opts, accept: 'application/vnd.github+json' }, checkTimeoutMs(opts));
+    } catch (err) {
+      if (isAbortError(err) || (opts.signal && opts.signal.aborted)) {
+        return cancelledCheck(base, source);
+      }
+      attempts.push({ source, error: err.message });
+      continue;
+    }
+    if (res.status < 200 || res.status >= 300) {
+      attempts.push({ source, status: res.status });
+      continue;
+    }
+    let rel;
+    try { rel = JSON.parse(res.body.toString('utf8')); } catch (_) {
+      attempts.push({ source, error: 'unparseable response' });
+      continue;
+    }
+    return processRelease(rel, base, opts, source);
+  }
+  return checkFailure(base, attempts);
 }
 
 /** Turn a parsed latest-release JSON into a check result. `source` names
@@ -541,7 +806,7 @@ function processRelease(rel, base, opts, source) {
       assetName: asset.name,
       sha256Name: sha.name,
       size: asset.size || null,
-      // Release API asset digest (sha256:<hex>) when GitHub provides it;
+      // Legacy apiBase asset digest (sha256:<hex>) when provided;
       // downloadVerified requires file AND .sha256 to match it.
       expectedSha256: parseAssetDigest(asset.digest),
       source,
@@ -557,7 +822,7 @@ function parseSha256Text(text) {
   return m ? m[0].toLowerCase() : null;
 }
 
-/** Release API asset digest "sha256:<hex>" -> lowercase hex, else null. */
+/** Legacy asset digest "sha256:<hex>" -> lowercase hex, else null. */
 function parseAssetDigest(digest) {
   const m = String(digest || '').trim().match(/^sha256:([0-9a-fA-F]{64})$/i);
   return m ? m[1].toLowerCase() : null;
@@ -589,7 +854,7 @@ function sha256File(filePath) {
  * Both files go through the mirror fallback chain (direct -> mirrors): a
  * failed/interrupted/corrupt attempt restarts from byte 0 on the next
  * source and progress resets (sourceReset event). Verification is never
- * relaxed: when info.expectedSha256 (Release API digest) is present, the
+ * relaxed: when info.expectedSha256 (legacy apiBase digest) is present, the
  * .sha256 content AND the downloaded file must both equal it; without a
  * digest the .sha256 content must still match the file. A source serving
  * a mismatching checksum/file is discarded and the next source tried;
@@ -659,7 +924,7 @@ async function downloadVerified(info, destDir, opts = {}) {
         continue;
       }
       if (digest && parsed !== digest) {
-        // Checksum file disagrees with the Release API digest: this
+        // Checksum file disagrees with the expected digest: this
         // source is stale or tampered; never trust it, try the next.
         sawDigestMismatch = true;
         shaAttempts.push({ source, error: '.sha256 does not match release digest' });
@@ -973,5 +1238,8 @@ module.exports = {
   buildSourceUrls,
   MIRROR_PREFIXES,
   sha256File,
-  DEFAULT_API_BASE
+  parseReleaseAtom,
+  buildAssetName,
+  DEFAULT_GITHUB_BASE,
+  DEFAULT_ASSET_NAME_TEMPLATE
 };

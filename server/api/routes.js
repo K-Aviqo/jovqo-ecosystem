@@ -33,6 +33,9 @@ const {
 } = require('../lib/imap-client');
 const ota = require('../lib/ota');
 const OTA_REPO = process.env.JOVQO_OTA_REPO || 'K-Aviqo/jovqo-ecosystem';
+// CI asset naming convention; check uses releases/latest redirect +
+// releases.atom mirrors, never the rate-limited REST API.
+const OTA_ASSET_NAME_TEMPLATE = '{repoName}-windows-v{version}.zip';
 const OTA_CURRENT_VERSION = require('../../package.json').version;
 
 // OTA progress state (JOVQO progress standard). The hub polls
@@ -1761,13 +1764,16 @@ async function handleApi(req, res, parsedUrl) {
     }
 
     if (pathname === '/api/ota/check' && method === 'GET') {
-      assertOutboundAllowed(store, 'api.github.com');
+      assertOutboundAllowed(store, 'github.com');
       const wasRunning = otaState.running;
       if (!wasRunning) {
         otaState = { ...otaState, stage: 'checking', reason: null,
           updatedAt: new Date().toISOString() };
       }
       const result = await ota.checkLatest(OTA_CURRENT_VERSION, OTA_REPO, {
+        assetNameTemplate: OTA_ASSET_NAME_TEMPLATE,
+        // Dummy/test overrides only; unset in production.
+        githubBase: process.env.JOVQO_OTA_GITHUB_BASE || undefined,
         apiBase: process.env.JOVQO_OTA_API_BASE || undefined,
         onProgress: wasRunning ? undefined : otaApplyProgressEvent
       });
@@ -1797,12 +1803,15 @@ async function handleApi(req, res, parsedUrl) {
           progress: otaProgressSnapshot()
         });
       }
-      assertOutboundAllowed(store, 'api.github.com');
+      assertOutboundAllowed(store, 'github.com');
       const controller = new AbortController();
       otaAbort = controller;
       otaResetState(body.version || null);
       try {
         const check = await ota.checkLatest(OTA_CURRENT_VERSION, OTA_REPO, {
+          assetNameTemplate: OTA_ASSET_NAME_TEMPLATE,
+          // Dummy/test overrides only; unset in production.
+          githubBase: process.env.JOVQO_OTA_GITHUB_BASE || undefined,
           apiBase: process.env.JOVQO_OTA_API_BASE || undefined,
           onProgress: otaApplyProgressEvent, signal: controller.signal
         });
