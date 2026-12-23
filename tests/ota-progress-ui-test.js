@@ -63,13 +63,13 @@ function staticChecks() {
   const core = fs.readFileSync(path.join(ROOT, 'public/js/jovqo-core.js'), 'utf8');
   check('JOVQO.api forwards AbortController signal',
     core.includes('if (options.signal) opts.signal = options.signal'));
-  check('jovqo-core VERSION 1.0.5', core.includes("VERSION: '1.0.5'"));
+  check('jovqo-core VERSION 1.0.6', core.includes("VERSION: '1.0.6'"));
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  check('package.json version 1.0.5', pkg.version === '1.0.5', pkg.version);
+  check('package.json version 1.0.6', pkg.version === '1.0.6', pkg.version);
   const yml = fs.readFileSync(path.join(ROOT, '.github/workflows/release.yml'), 'utf8');
-  check('release.yml example tag v1.0.5', yml.includes('e.g. v1.0.5'));
+  check('release.yml example tag v1.0.6', yml.includes('e.g. v1.0.6'));
   const bp = fs.readFileSync(path.join(ROOT, 'scripts/build-packages.js'), 'utf8');
-  check('build-packages VERSION 1.0.5', bp.includes("const VERSION = '1.0.5'"));
+  check('build-packages VERSION 1.0.6', bp.includes("const VERSION = '1.0.6'"));
 }
 
 // ---- integration: real server + dummy GitHub ---------------------------
@@ -78,15 +78,15 @@ const github = http.createServer((req, res) => {
   const p = new URL(req.url, 'http://127.0.0.1').pathname;
   let m;
   if ((m = p.match(/^\/([\w.-]+)\/([\w.-]+)\/releases\/latest$/))) {
-    res.writeHead(302, { Location: `https://github.com/${m[1]}/${m[2]}/releases/tag/v1.0.6` });
+    res.writeHead(302, { Location: `https://github.com/${m[1]}/${m[2]}/releases/tag/v1.0.7` });
     return res.end();
   }
   if (/^\/[\w.-]+\/[\w.-]+\/releases\.atom$/.test(p)) {
     res.writeHead(200, { 'Content-Type': 'application/atom+xml' });
     return res.end('<?xml version="1.0" encoding="UTF-8"?>\n<feed xmlns="http://www.w3.org/2005/Atom">'
-      + '<entry><id>tag:github.com,2008:Repository/1/v1.0.6</id>'
-      + '<link rel="alternate" type="text/html" href="https://github.com/K-Aviqo/jovqo-ecosystem/releases/tag/v1.0.6"/>'
-      + '<title>JOVQO v1.0.6</title><updated>2026-12-23T00:00:00Z</updated>'
+      + '<entry><id>tag:github.com,2008:Repository/1/v1.0.7</id>'
+      + '<link rel="alternate" type="text/html" href="https://github.com/K-Aviqo/jovqo-ecosystem/releases/tag/v1.0.7"/>'
+      + '<title>JOVQO v1.0.7</title><updated>2026-12-23T00:00:00Z</updated>'
       + '<content type="html">notes</content></entry></feed>');
   }
   if ((m = p.match(/^\/[\w.-]+\/[\w.-]+\/releases\/download\/([^/]+)\/([^/]+)$/))) {
@@ -150,7 +150,7 @@ async function main() {
 
     // 1. Happy path: staged done with explicit terminal progress.
     scenario.shaOk = true; scenario.slowAsset = false;
-    let r = await api(base, 'POST', '/api/ota/apply', { confirm: true, version: '1.0.6' });
+    let r = await api(base, 'POST', '/api/ota/apply', { confirm: true, version: '1.0.7' });
     check('apply ok (staged, source mode)', r.status === 200 && r.data.ok === true,
       `status=${r.status} ${JSON.stringify(r.data).slice(0, 160)}`);
     r = await api(base, 'GET', '/api/ota/progress');
@@ -161,7 +161,7 @@ async function main() {
 
     // 2. Checksum failure: explicit failed stage + reason (was frozen).
     scenario.shaOk = false;
-    r = await api(base, 'POST', '/api/ota/apply', { confirm: true, version: '1.0.6' });
+    r = await api(base, 'POST', '/api/ota/apply', { confirm: true, version: '1.0.7' });
     check('checksum apply refused 422 with reason',
       r.status === 422 && r.data.reason === 'checksum_failed' && !!r.data.messageZh);
     r = await api(base, 'GET', '/api/ota/progress');
@@ -181,7 +181,7 @@ async function main() {
 
     // 4. Cancel mid-download: running progress visible, then cancelled.
     scenario.slowAsset = true;
-    const applyPromise = api(base, 'POST', '/api/ota/apply', { confirm: true, version: '1.0.6' });
+    const applyPromise = api(base, 'POST', '/api/ota/apply', { confirm: true, version: '1.0.7' });
     let sawRunning = false;
     for (let i = 0; i < 50 && !sawRunning; i++) {
       await sleep(150);

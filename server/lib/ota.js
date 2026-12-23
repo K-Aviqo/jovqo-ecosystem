@@ -7,15 +7,21 @@
  *   checkLatest()      -> latest GitHub Release WITHOUT the REST API (the
  *                         unauthenticated API rate limit, 60 req/hour/IP,
  *                         made checks fail with HTTP 403); reports
- *                         update/latest/no_release/error. Order (mirrors
- *                         FIRST, direct LAST — direct github.com from
- *                         mainland China without a VPN times out and must
- *                         never gate the check):
- *                         (a) the releases.atom feed via each mirror prefix;
- *                         (b) if every mirror fails, the check-only
- *                         ota.json manifest via jsDelivr, then via
- *                         jovqo.pages.dev ({"version":"x.y.z"}; check
- *                         only — downloads never come from a manifest);
+ *                         update/latest/no_release/error. Order (R2
+ *                         FIRST, mirrors next, direct LAST — direct
+ *                         github.com from mainland China without a VPN
+ *                         times out and must never gate the check):
+ *                         (a) the R2 manifest
+ *                         https://jovqo.pages.dev/ota/<repo>.json
+ *                         ({version, asset, sha256, size, notes},
+ *                         strictly validated; downloads then come from
+ *                         https://jovqo.pages.dev/ota/files/<repo>/
+ *                         <version>/<asset> + same-name .sha256);
+ *                         (b) the releases.atom feed via each mirror
+ *                         prefix, then the check-only ota.json manifest
+ *                         via jsDelivr ({"version":"x.y.z"}; version
+ *                         only — downloads still try R2 files first,
+ *                         then the mirror chain);
  *                         (c) if that fails too, GET
  *                         github.com/<repo>/releases/latest direct without
  *                         following the redirect — the Location header
@@ -59,17 +65,17 @@
  *   Windows-script mode emits 'installing' only: backup/replace happen in
  *   the updater script after exit, so no 'done' is claimed before it runs.
  *
- * Mirror-first fallback (mainland China, no VPN needed):
+ * R2-first fallback (mainland China, no VPN needed):
  *   Direct github.com is often slow/blocked there, and trying it first
- *   burned the whole check on a dead connection. Every github.com URL
- *   (the atom feed, the asset and its .sha256) is therefore tried
- *   MIRRORS FIRST, DIRECT LAST, by prefixing the full original URL:
- *   gh-proxy.com -> gh-proxy.org -> direct. (Mirror content
- *   re-verified 2026-12-23: only these two mirrors serve a
+ *   burned the whole check on a dead connection. The check tries the
+ *   R2 manifest first; the asset and its .sha256 are tried R2 files
+ *   first, then MIRRORS, DIRECT LAST, by prefixing the full original
+ *   GitHub URL: gh-proxy.com -> gh-proxy.org -> direct. (Mirror
+ *   content re-verified 2026-12-23: only these two mirrors serve a
  *   legitimate releases.atom; every other previously listed mirror
  *   has been removed.)
- *   checkLatest's chain is: mirrored releases.atom (each mirror) ->
- *   ota.json manifest, check only (jsDelivr -> jovqo.pages.dev) ->
+ *   checkLatest's chain is: R2 manifest -> mirrored releases.atom
+ *   (each mirror) -> ota.json manifest, check only (jsDelivr) ->
  *   direct /releases/latest redirect probe -> direct releases.atom.
  *   Per-source timeouts: mirrors <= 8s, manifest <= 5s each,
  *   direct <= 3s — a hard deadline
@@ -83,7 +89,11 @@
  *   opts.mirrorPrefixes replaces the prefix list (tests/custom mirrors);
  *   opts.noMirrors=true disables mirror prefixes;
  *   opts.manifestSources replaces the manifest list (tests/dummy);
- *   opts.noManifest=true disables the manifest fallback.
+ *   opts.noManifest=true disables the manifest fallback;
+ *   opts.r2ManifestUrl / opts.r2BaseUrl point the R2 manifest/files
+ *   at a dummy server (tests); opts.noR2=true disables the R2 chain.
+ *   With a non-github.com opts.githubBase and no explicit R2 override,
+ *   no R2 request is made (dummy checks never leak to the real CDN).
  *   Results carry `source` and,
  *   on total failure, an `attempts` summary.
  *
@@ -103,7 +113,9 @@
  *   are contacted directly, by design.
  *
  * Security notes:
- *   - Mirrors are transport only; verification is NOT relaxed. The .sha256
+ *   - R2 and mirrors are transport only; verification is NOT relaxed.
+ *     An R2 manifest's sha256 becomes update.expectedSha256, so the
+ *     .sha256 file AND the downloaded file must both match it. The .sha256
  *     file is fetched through the same fallback chain and must match the
  *     downloaded file. (Legacy apiBase path only: when the Release JSON
  *     asset carries a digest, sha256:<hex>, surfaced as
@@ -147,18 +159,65 @@ const MIRROR_PREFIXES = [
 const MIRROR_TIMEOUT_MS = 8000; // each mirror source, at most
 const MANIFEST_TIMEOUT_MS = 5000; // each ota.json manifest source, at most
 const DIRECT_TIMEOUT_MS = 3000; // direct github.com, at most
+// R2-first chain (own CDN via the JOVQO Pages site): check manifest
+// at <R2_OTA_BASE>/<repo>.json, files at
+// <R2_OTA_BASE>/files/<repo>/<version>/<asset>[.sha256].
+const R2_OTA_BASE = 'https://jovqo.pages.dev/ota';
 
 /**
- * Ordered candidate URLs for one original URL — MIRRORS FIRST, DIRECT
- * LAST: [{source:'gh-proxy.com', url:prefix+url}, ..., {source:'direct',
- * url}]. Only github.com URLs get mirror prefixes (an already
- * prefixed or third-party URL is fetched as-is, never double-prefixed).
- * opts.mirrorPrefixes (array) replaces the default list and applies to the
- * URL as given — the test/custom-mirror override. opts.noMirrors disables.
+ * R2 file URL derived from a GitHub release-download URL
+ * (/<owner>/<repo>/releases/download/v<version>/<asset> ->
+ * <r2Base>/files/<repo>/<version>/<asset>), else null. Only derived
+ * for github.com URLs, or when opts.r2BaseUrl points at a dummy R2
+ * server (tests); opts.noR2 disables derivation entirely.
+ */
+function deriveR2FileUrl(urlStr, opts = {}) {
+  if (opts.noR2) return null;
+  let u;
+  try { u = new URL(String(urlStr || '')); } catch (_) { return null; }
+  const customBase = opts.r2BaseUrl ? String(opts.r2BaseUrl).replace(/\/+$/, '') : null;
+  if (!customBase && u.hostname.toLowerCase() !== 'github.com') return null;
+  const m = u.pathname.match(/^\/[^/]+\/([^/]+)\/releases\/download\/v([^/]+)\/([^/]+)$/);
+  if (!m) return null;
+  const seg = (x) => {
+    try { return encodeURIComponent(decodeURIComponent(x)); } catch (_) { return x; }
+  };
+  return `${customBase || R2_OTA_BASE}/files/${seg(m[1])}/${seg(m[2])}/${seg(m[3])}`;
+}
+
+/** True when urlStr is an R2 OTA file URL (production or dummy base). */
+function isR2FileUrl(urlStr, opts = {}) {
+  const raw = String(urlStr || '');
+  if (opts.r2BaseUrl && raw.startsWith(`${String(opts.r2BaseUrl).replace(/\/+$/, '')}/files/`)) {
+    return true;
+  }
+  try {
+    const u = new URL(raw);
+    return u.hostname.toLowerCase() === 'jovqo.pages.dev'
+      && /^\/ota\/files\/[^/]+\/[^/]+\/[^/]+$/.test(u.pathname);
+  } catch (_) { return false; }
+}
+
+/**
+ * Ordered candidate URLs for one original URL — R2 FIRST (release
+ * downloads only), MIRRORS NEXT, DIRECT LAST:
+ * [{source:'r2', url}, {source:'gh-proxy.com', url:prefix+url}, ...,
+ * {source:'direct', url}]. An R2 file URL itself yields just the R2
+ * candidate (downloadVerified appends the GitHub fallback chain from
+ * update.fallbackDownloadUrl/fallbackSha256Url). Only github.com URLs
+ * get mirror prefixes (an already prefixed or third-party URL is
+ * fetched as-is, never double-prefixed). opts.mirrorPrefixes (array)
+ * replaces the default list and applies to the URL as given — the
+ * test/custom-mirror override (R2 is then derived only when
+ * opts.r2BaseUrl is set, so dummy checks never leak to the real CDN).
+ * opts.noMirrors disables mirrors; opts.noR2 disables the R2 head.
  */
 function buildSourceUrls(urlStr, opts = {}) {
   const direct = { source: 'direct', url: String(urlStr || '') };
-  if (opts.noMirrors) return [direct];
+  if (isR2FileUrl(direct.url, opts)) return [{ source: 'r2', url: direct.url }];
+  const r2Url = deriveR2FileUrl(direct.url, opts);
+  const head = r2Url ? [{ source: 'r2', url: r2Url }] : [];
+  if (opts.noMirrors) return [...head, direct];
   const custom = Array.isArray(opts.mirrorPrefixes) ? opts.mirrorPrefixes : null;
   if (!custom) {
     let host = '';
@@ -166,7 +225,7 @@ function buildSourceUrls(urlStr, opts = {}) {
     if (host !== 'github.com') return [direct];
   }
   const prefixes = custom || MIRROR_PREFIXES;
-  const out = [];
+  const out = [...head];
   for (const raw of prefixes) {
     const prefix = String(raw || '').trim();
     if (!prefix) continue;
@@ -179,6 +238,20 @@ function buildSourceUrls(urlStr, opts = {}) {
     out.push({ source, url: normalized + direct.url });
   }
   out.push(direct); // direct github.com: last resort only
+  return out;
+}
+
+/** Concatenate source chains, de-duplicated by URL (first wins). */
+function mergeSourceUrls(...chains) {
+  const seen = new Set();
+  const out = [];
+  for (const chain of chains) {
+    for (const item of chain || []) {
+      if (!item || seen.has(item.url)) continue;
+      seen.add(item.url);
+      out.push(item);
+    }
+  }
   return out;
 }
 
@@ -504,9 +577,10 @@ function pickShaAsset(assets, assetName) {
  *   userAgent, allowHttp, signal, onProgress}
  *
  * Default path never touches the GitHub REST API (unauthenticated rate
- * limit), mirrors first / direct last: (a) releases.atom via each
- * mirror prefix; (b) ota.json manifest via jsDelivr then
- * jovqo.pages.dev (check only); (c) direct GET
+ * limit), R2 first / mirrors next / direct last: (a) R2 manifest
+ * (full {version, asset, sha256, size, notes}, strictly validated);
+ * (b) releases.atom via each mirror prefix, then ota.json manifest
+ * via jsDelivr (check only); (c) direct GET
  * <githubBase>/<repo>/releases/latest without following the
  * redirect, tag parsed from Location; (d) releases.atom direct.
  * Asset/.sha256 URLs are
@@ -521,9 +595,12 @@ function pickShaAsset(assets, assetName) {
  *      name, notes, downloadUrl, sha256Url, assetName, sha256Name, size,
  *      expectedSha256, source, publishedAt, htmlUrl}}
  *      (notes/publishedAt come from the atom entry when that path was
- *      used, notes:'' on the redirect path; expectedSha256 is null except
- *      on the legacy apiBase path — the .sha256 file check in
- *      downloadVerified is mandatory either way)
+ *      used, notes:'' on the redirect path; on the R2 path downloadUrl/
+ *      sha256Url point at R2 files, fallbackDownloadUrl/
+ *      fallbackSha256Url carry the GitHub chain, size is the manifest
+ *      size and expectedSha256 is the manifest sha256; otherwise
+ *      expectedSha256 is null except on the legacy apiBase path — the
+ *      .sha256 file check in downloadVerified is mandatory either way)
  *   {status:'latest', currentVersion, repo, latestVersion, source}
  *   {status:'no_release', currentVersion, repo, reason, message, messageEn}
  *      (only when every source 404s / reports no stable release, or the
@@ -748,11 +825,13 @@ async function tryAtomSource(source, sourceUrl, base, opts) {
 
 
 /**
- * Ordered check-only ota.json manifest sources for a repo:
- * jsDelivr (the repo's own ota.json on main) first, then the
- * jovqo.pages.dev copy. A manifest only ever supplies a version
- * number for the check; asset/.sha256 download URLs are still the
- * canonical github.com ones and downloads never come from here.
+ * Ordered check-only ota.json manifest sources for a repo: jsDelivr
+ * (the repo's own ota.json on main). The jovqo.pages.dev copy is the
+ * R2 manifest, tried FIRST with full-field validation (see
+ * buildR2ManifestUrl), so it is not repeated here. A check-only
+ * manifest only ever supplies a version number; asset/.sha256
+ * download URLs are still the canonical github.com ones (the
+ * download chain itself still tries R2 files first).
  * opts.manifestSources ([{source, url}] or [url]) replaces the list
  * (dummy/test servers); opts.noManifest=true disables it. With a
  * non-github.com opts.githubBase (dummy/test server) and no explicit
@@ -782,9 +861,7 @@ function buildManifestSources(repo, opts = {}) {
   if (!parts[0] || !parts[1]) return [];
   return [
     { source: 'jsdelivr-manifest',
-      url: `https://cdn.jsdelivr.net/gh/${parts[0]}/${parts[1]}@main/ota.json` },
-    { source: 'pages-manifest',
-      url: `https://jovqo.pages.dev/ota/${parts[1]}.json` }
+      url: `https://cdn.jsdelivr.net/gh/${parts[0]}/${parts[1]}@main/ota.json` }
   ];
 }
 
@@ -826,9 +903,119 @@ async function tryManifestSource(source, sourceUrl, base, opts) {
     base, opts, source) };
 }
 
-/** Default check, MIRRORS FIRST / DIRECT LAST: (a) releases.atom via
- * each mirror, (b) ota.json manifest via jsDelivr then
- * jovqo.pages.dev (check only), (c) direct /releases/latest
+/** R2 manifest URL for a repo, or null when the R2 head is off:
+ * opts.noR2, or a non-github.com opts.githubBase (dummy server)
+ * without an explicit opts.r2ManifestUrl / opts.r2BaseUrl override —
+ * a dummy check must never leak to the real CDN. */
+function buildR2ManifestUrl(repo, opts = {}) {
+  if (opts.noR2) return null;
+  if (opts.r2ManifestUrl) return String(opts.r2ManifestUrl);
+  const parts = String(repo || '').split('/');
+  if (!parts[0] || !parts[1]) return null;
+  if (opts.r2BaseUrl) {
+    return `${String(opts.r2BaseUrl).replace(/\/+$/, '')}/${parts[1]}.json`;
+  }
+  let host = '';
+  try { host = new URL(githubBaseOf(opts)).hostname.toLowerCase(); } catch (_) { return null; }
+  if (host !== 'github.com') return null;
+  return `${R2_OTA_BASE}/${parts[1]}.json`;
+}
+
+/** R2 manifest body -> {version, asset, sha256, size, notes}, else
+ * null. Strict: x.y.z version, safe asset basename (.zip/.exe, no
+ * path separators or traversal), 64-hex sha256, positive integer
+ * size, optional string notes. Anything else (including a legacy
+ * version-only manifest) is not an R2 answer and the caller falls
+ * through to the mirror chain. */
+function parseR2Manifest(text) {
+  let data;
+  try { data = JSON.parse(String(text || '')); } catch (_) { return null; }
+  if (!data || typeof data !== 'object') return null;
+  const version = typeof data.version === 'string'
+    ? data.version.trim().replace(/^v/i, '') : '';
+  if (!/^\d+\.\d+\.\d+$/.test(version)) return null;
+  const asset = typeof data.asset === 'string' ? data.asset : '';
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*\.(zip|exe)$/.test(asset) || asset.includes('..')) {
+    return null;
+  }
+  let sha256 = typeof data.sha256 === 'string' ? data.sha256.trim().toLowerCase() : '';
+  if (sha256.startsWith('sha256:')) sha256 = sha256.slice('sha256:'.length);
+  if (!/^[0-9a-f]{64}$/.test(sha256)) return null;
+  const size = data.size;
+  if (!Number.isInteger(size) || size <= 0) return null;
+  const notes = data.notes == null ? '' : data.notes;
+  if (typeof notes !== 'string') return null;
+  return { version, asset, sha256, size, notes: notes.slice(0, 2000) };
+}
+
+/** One R2 manifest attempt (<= MANIFEST_TIMEOUT_MS). Same outcome
+ * shape as tryAtomSource; a valid manifest is a definitive answer
+ * (update with R2 download URLs + GitHub fallback, or latest). */
+async function tryR2ManifestSource(manifestUrl, base, opts) {
+  const source = 'r2';
+  let res;
+  try {
+    res = await httpGetWithDeadline(manifestUrl,
+      { ...opts, accept: 'application/json', maxBytes: MAX_SHA_BYTES },
+      Math.min(sourceTimeoutMs(source, opts), MANIFEST_TIMEOUT_MS));
+  } catch (err) {
+    if (isAbortError(err) || (opts.signal && opts.signal.aborted)) {
+      return { cancelled: source };
+    }
+    return { attempt: { source, error: err.message } };
+  }
+  if (res.status < 200 || res.status >= 300) {
+    return { attempt: { source, status: res.status } };
+  }
+  const manifest = parseR2Manifest(res.body.toString('utf8'));
+  if (!manifest) {
+    return { attempt: { source, error: 'unparseable R2 manifest' } };
+  }
+  const { version, asset, sha256, size, notes } = manifest;
+  if (compareVersions(version, base.currentVersion) <= 0) {
+    return { result: { ...base, status: 'latest', latestVersion: version, source,
+      message: '已是最新版本。', messageEn: 'You are on the latest version.' } };
+  }
+  // Files live beside the manifest: <r2Base>/files/<repo>/<version>/<asset>.
+  let r2Base = opts.r2BaseUrl ? String(opts.r2BaseUrl).replace(/\/+$/, '') : null;
+  if (!r2Base) {
+    try { r2Base = `${new URL(manifestUrl).origin}/ota`; } catch (_) { r2Base = R2_OTA_BASE; }
+  }
+  const repoName = String(base.repo).split('/')[1] || '';
+  const downloadUrl = `${r2Base}/files/${encodeURIComponent(repoName)}`
+    + `/${encodeURIComponent(version)}/${encodeURIComponent(asset)}`;
+  const githubBase = githubBaseOf(opts);
+  const fallbackDownloadUrl = `${githubBase}/${base.repo}/releases/download/`
+    + `v${encodeURIComponent(version)}/${encodeURIComponent(asset)}`;
+  return { result: {
+    ...base,
+    status: 'update',
+    source,
+    update: {
+      version,
+      tag: `v${version}`,
+      name: `v${version}`,
+      notes,
+      downloadUrl,
+      sha256Url: `${downloadUrl}.sha256`,
+      fallbackDownloadUrl,
+      fallbackSha256Url: `${fallbackDownloadUrl}.sha256`,
+      assetName: asset,
+      sha256Name: `${asset}.sha256`,
+      size,
+      // Manifest digest: downloadVerified requires the .sha256 file
+      // content AND the downloaded file to match it (three-way).
+      expectedSha256: sha256,
+      source,
+      publishedAt: null,
+      htmlUrl: `${githubBase}/${base.repo}/releases/tag/v${encodeURIComponent(version)}`
+    }
+  } };
+}
+
+/** Default check, R2 FIRST / MIRRORS NEXT / DIRECT LAST: (a) R2
+ * manifest, (b) releases.atom via each mirror, then ota.json
+ * manifest via jsDelivr (check only), (c) direct /releases/latest
  * redirect, (d) direct releases.atom. No REST API, no rate limit.
  * Direct github.com from
  *  mainland China without a VPN times out, so it must never gate the
@@ -841,7 +1028,16 @@ async function checkLatestViaWeb(base, opts) {
   const mirrorAtomSources = atomSources.filter((x) => x.source !== 'direct');
   const directAtom = atomSources.find((x) => x.source === 'direct');
 
-  // (a) Mirrored atom, each mirror in order.
+  // (a) R2 manifest first (own CDN, full-field strict validation).
+  const r2ManifestUrl = buildR2ManifestUrl(base.repo, opts);
+  if (r2ManifestUrl) {
+    const outcome = await tryR2ManifestSource(r2ManifestUrl, base, opts);
+    if (outcome.cancelled) return cancelledCheck(base, outcome.cancelled);
+    if (outcome.result) return outcome.result;
+    attempts.push(outcome.attempt);
+  }
+
+  // (b) Mirrored atom, each mirror in order.
   for (const { source, url: sourceUrl } of mirrorAtomSources) {
     const outcome = await tryAtomSource(source, sourceUrl, base, opts);
     if (outcome.cancelled) return cancelledCheck(base, outcome.cancelled);
@@ -849,8 +1045,8 @@ async function checkLatestViaWeb(base, opts) {
     attempts.push(outcome.attempt);
   }
 
-  // (b) Check-only ota.json manifest, jsDelivr then jovqo.pages.dev.
-  // Only reached when every mirror failed; direct is still last.
+  // (c) Check-only ota.json manifest via jsDelivr.
+  // Only reached when R2 and every mirror failed; direct is still last.
   for (const { source, url: sourceUrl } of buildManifestSources(base.repo, opts)) {
     const outcome = await tryManifestSource(source, sourceUrl, base, opts);
     if (outcome.cancelled) return cancelledCheck(base, outcome.cancelled);
@@ -858,7 +1054,7 @@ async function checkLatestViaWeb(base, opts) {
     attempts.push(outcome.attempt);
   }
 
-  // (c) Direct redirect probe. Mirrors are never used here: they do not
+  // (d) Direct redirect probe. Mirrors are never used here: they do not
   // preserve the /releases/latest -> /releases/tag/<tag> redirect.
   const latestUrl = `${githubBase}/${base.repo}/releases/latest`;
   try {
@@ -898,7 +1094,7 @@ async function checkLatestViaWeb(base, opts) {
     attempts.push({ source: 'direct', error: err.message });
   }
 
-  // (d) Direct atom, last resort.
+  // (e) Direct atom, last resort.
   if (directAtom) {
     const outcome = await tryAtomSource('direct-atom', directAtom.url, base, opts);
     if (outcome.cancelled) return cancelledCheck(base, outcome.cancelled);
@@ -1031,7 +1227,9 @@ function sha256File(filePath) {
  * info: the `update` object from checkLatest (or the whole check result).
  * Downloads the .sha256 first, then the asset to <destDir>/<assetName>.part,
  * verifies SHA-256, and only then renames to <destDir>/<assetName>.
- * Both files go through the mirror-first chain (mirrors -> direct last): a
+ * Both files go through the R2-first chain (R2 files -> mirrors ->
+ * direct last; update.fallbackDownloadUrl/fallbackSha256Url supply
+ * the GitHub chain when the primary URLs are R2): a
  * failed/interrupted/corrupt attempt restarts from byte 0 on the next
  * source and progress resets (sourceReset event). Verification is never
  * relaxed: when info.expectedSha256 (legacy apiBase digest) is present, the
@@ -1082,7 +1280,10 @@ async function downloadVerified(info, destDir, opts = {}) {
     let shaSource = null;
     let sawBadSha = false;
     let sawDigestMismatch = false;
-    for (const { source, url: sourceUrl } of buildSourceUrls(update.sha256Url, opts)) {
+    const shaSources = mergeSourceUrls(
+      buildSourceUrls(update.sha256Url, opts),
+      update.fallbackSha256Url ? buildSourceUrls(update.fallbackSha256Url, opts) : []);
+    for (const { source, url: sourceUrl } of shaSources) {
       throwIfAborted(opts.signal);
       let shaRes;
       try {
@@ -1138,7 +1339,9 @@ async function downloadVerified(info, destDir, opts = {}) {
     // ---- asset through the fallback chain ----
     const dlAttempts = [];
     let sawChecksumMismatch = false;
-    const assetSources = buildSourceUrls(update.downloadUrl, opts);
+    const assetSources = mergeSourceUrls(
+      buildSourceUrls(update.downloadUrl, opts),
+      update.fallbackDownloadUrl ? buildSourceUrls(update.fallbackDownloadUrl, opts) : []);
     for (let i = 0; i < assetSources.length; i++) {
       const { source, url: sourceUrl } = assetSources[i];
       throwIfAborted(opts.signal);
@@ -1154,7 +1357,7 @@ async function downloadVerified(info, destDir, opts = {}) {
         dl = await httpGet(sourceUrl, {
           ...opts, expectedTotal: totalHint, progressVersion: version,
           progressSource: source, _tracker: null,
-          // Socket-stall timeout per source (mirror <=8s, direct <=3s):
+          // Socket-stall timeout per source (R2/mirror <=8s, direct <=3s):
           // a hung source falls through to the next one, while a
           // progressing download is never cut off by total time.
           timeoutMs: sourceTimeoutMs(source, { timeoutMs: opts.timeoutMs })
@@ -1425,6 +1628,10 @@ module.exports = {
   MANIFEST_TIMEOUT_MS,
   buildManifestSources,
   parseManifestVersion,
+  R2_OTA_BASE,
+  buildR2ManifestUrl,
+  parseR2Manifest,
+  deriveR2FileUrl,
   DIRECT_TIMEOUT_MS,
   sourceTimeoutMs,
   sha256File,

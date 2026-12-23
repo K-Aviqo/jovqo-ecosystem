@@ -456,11 +456,15 @@ async function main() {
     'https://github.com/K-Aviqo/jovqo-browser/releases/download/v1.0.5/jovqo-browser-windows-v1.0.5.zip');
   const shaUrls = ota.buildSourceUrls(
     'https://github.com/K-Aviqo/jovqo-browser/releases/download/v1.0.5/jovqo-browser-windows-v1.0.5.zip.sha256');
-  check('buildSourceUrls: download + .sha256 also mirror-first, direct last',
-    dlUrls.length === 3 && dlUrls[0].source === 'gh-proxy.com'
-      && dlUrls[1].source === 'gh-proxy.org' && dlUrls[2].source === 'direct'
-      && shaUrls.length === 3 && shaUrls[0].source === 'gh-proxy.com'
-      && shaUrls[1].source === 'gh-proxy.org' && shaUrls[2].source === 'direct');
+  check('buildSourceUrls: download + .sha256 R2-first, mirrors, direct last',
+    dlUrls.length === 4 && dlUrls[0].source === 'r2'
+      && dlUrls[0].url === 'https://jovqo.pages.dev/ota/files/jovqo-browser/1.0.5/jovqo-browser-windows-v1.0.5.zip'
+      && dlUrls[1].source === 'gh-proxy.com'
+      && dlUrls[2].source === 'gh-proxy.org' && dlUrls[3].source === 'direct'
+      && shaUrls.length === 4 && shaUrls[0].source === 'r2'
+      && shaUrls[0].url === 'https://jovqo.pages.dev/ota/files/jovqo-browser/1.0.5/jovqo-browser-windows-v1.0.5.zip.sha256'
+      && shaUrls[1].source === 'gh-proxy.com'
+      && shaUrls[2].source === 'gh-proxy.org' && shaUrls[3].source === 'direct');
   const customUrls = ota.buildSourceUrls('https://github.com/a/b/releases.atom',
     { mirrorPrefixes: mirrors });
   check('buildSourceUrls: custom mirrors also before direct',
@@ -486,15 +490,19 @@ async function main() {
       && !otaSrc.includes(['gh.ll', 'kk.cc'].join(''))
       && !otaSrc.includes(['gh.id', 'ayer.com'].join(''))
       && !otaSrc.includes(['gh', 'proxy.vip'].join('')));
-  check('buildManifestSources: jsDelivr then pages, exact default URLs',
+  check('buildManifestSources: jsDelivr only (pages is the R2 head), exact URLs',
     JSON.stringify(ota.buildManifestSources('K-Aviqo/jovqo-browser')) === JSON.stringify([
       { source: 'jsdelivr-manifest',
-        url: 'https://cdn.jsdelivr.net/gh/K-Aviqo/jovqo-browser@main/ota.json' },
-      { source: 'pages-manifest', url: 'https://jovqo.pages.dev/ota/jovqo-browser.json' }])
+        url: 'https://cdn.jsdelivr.net/gh/K-Aviqo/jovqo-browser@main/ota.json' }])
       && JSON.stringify(ota.buildManifestSources('K-Aviqo/jovqo-ecosystem')) === JSON.stringify([
         { source: 'jsdelivr-manifest',
-          url: 'https://cdn.jsdelivr.net/gh/K-Aviqo/jovqo-ecosystem@main/ota.json' },
-        { source: 'pages-manifest', url: 'https://jovqo.pages.dev/ota/jovqo-ecosystem.json' }]));
+          url: 'https://cdn.jsdelivr.net/gh/K-Aviqo/jovqo-ecosystem@main/ota.json' }])
+      && ota.buildR2ManifestUrl('K-Aviqo/jovqo-browser')
+        === 'https://jovqo.pages.dev/ota/jovqo-browser.json'
+      && ota.buildR2ManifestUrl('K-Aviqo/jovqo-ecosystem')
+        === 'https://jovqo.pages.dev/ota/jovqo-ecosystem.json'
+      && ota.buildR2ManifestUrl('K-Aviqo/jovqo-browser', { githubBase: gh }) === null
+      && ota.buildR2ManifestUrl('K-Aviqo/jovqo-browser', { noR2: true }) === null);
   check('buildManifestSources: noManifest disables, dummy githubBase gates defaults',
     ota.buildManifestSources('K-Aviqo/jovqo-browser', { noManifest: true }).length === 0
       && ota.buildManifestSources('K-Aviqo/jovqo-browser', { githubBase: gh }).length === 0
@@ -511,7 +519,7 @@ async function main() {
   const rootOtaJson = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'ota.json'), 'utf8'));
   const rootPkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
   check('repo root ota.json matches package.json version',
-    rootOtaJson.version === rootPkg.version && rootOtaJson.version === '1.0.5',
+    rootOtaJson.version === rootPkg.version && rootOtaJson.version === '1.0.6',
     `ota.json=${rootOtaJson.version} package.json=${rootPkg.version}`);
   const otherUrls = ota.buildSourceUrls('https://example.com/file.zip');
   check('buildSourceUrls: non-github host never mirrored',

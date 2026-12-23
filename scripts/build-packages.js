@@ -7,7 +7,7 @@ const { execSync } = require('child_process');
 
 const ROOT = path.join(__dirname, '..');
 const DIST = path.join(ROOT, 'dist');
-const VERSION = '1.0.5';
+const VERSION = '1.0.6';
 
 function ensureCleanDir(dir) {
   if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
