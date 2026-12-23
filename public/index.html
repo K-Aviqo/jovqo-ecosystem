@@ -315,9 +315,27 @@
       document.getElementById('btn-privacy').onclick = () => JOVQO.openPrivacyModal();
       // ---- OTA update: check -> version + notes -> explicit confirm ->
       //      progress (stage steps, %, size, speed, ETA, cancel) -> done.
-      //      Progress is polled from /api/ota/progress; closing the modal
+      //      Progress is polled from /api/ota/progress; hiding the overlay
       //      does not stop the download (background), and clicking the OTA
-      //      button again reopens the live progress view. ----
+      //      button again reopens the live progress view.
+      // Root causes of "clicked update, no progress bar" fixed here:
+      //  (1) the apply fetch used to start BEFORE the progress modal
+      //      opened; now the confirm modal closes and the progress
+      //      overlay shows synchronously, and only then is the request
+      //      sent — no frame where the click looks dead.
+      //  (2) progress used the single shared modal slot (openModal
+      //      closes any existing modal), so any other modal — or a
+      //      backdrop/✕ click — silently killed it and polling stopped.
+      //      The overlay is now its own element on document.body, held
+      //      by the module-level otaUi strong reference, re-attaches if
+      //      removed, ignores backdrop clicks, and force-reappears with
+      //      the reason on done/failed/cancelled.
+      //  (3) polling had no in-flight guard/timeout and swallowed every
+      //      error, so a dead server meant a silently frozen bar. Polls
+      //      now use AbortController timeouts, never overlap, ignore
+      //      out-of-order replies, and surface reconnect attempts.
+      //  (4) cancel failure was swallowed, leaving a stuck "正在取消…";
+      //      the reason is now shown and the button re-enabled. ----
       const OTA_STAGES = [
         ['checking', '检查更新', 'Check'],
         ['downloading', '下载', 'Download'],
@@ -339,160 +357,273 @@
         if (sec < 60) return sec + 's';
         return Math.floor(sec / 60) + 'm ' + String(sec % 60).padStart(2, '0') + 's';
       };
-
-      function showOtaProgressModal(version, applyPromise) {
-        let pollTimer = null;
-        let finished = false;
-        JOVQO.openModal({
-          title: L('正在更新', 'Updating') + (version ? ' v' + version : ''),
-          width: 620,
-          bodyHtml: `
+      const otaUi = {
+        el: null, running: false, cancelling: false, finishedStage: null,
+        version: null, hiddenByUser: false, message: '',
+        prog: { stage: 'checking', percent: 0, downloaded: null, total: null, speed: null, eta: null },
+        pollTimer: null, pollInFlight: false, pollSeq: 0, pollFailures: 0,
+        lastPaintAt: 0, paintTimer: null, pendingProg: null, watchdog: null
+      };
+      function ensureOtaOverlay() {
+        if (!otaUi.el) {
+          const el = document.createElement('div');
+          el.id = 'jovqo-ota-progress-overlay';
+          el.setAttribute('role', 'dialog');
+          el.setAttribute('aria-modal', 'true');
+          el.style.cssText = 'position:fixed;inset:0;z-index:280;display:none;align-items:center;' +
+            'justify-content:center;background:rgba(2,10,8,0.55);backdrop-filter:blur(6px);';
+          el.innerHTML = `
             <style>@keyframes jovqo-ota-slide{0%{transform:translateX(-110%)}100%{transform:translateX(320%)}}
             .jovqo-ota-indeterminate{animation:jovqo-ota-slide 1.2s ease-in-out infinite;}</style>
-            <div id="ota-steps" style="display:flex;gap:4px;flex-wrap:wrap;font-size:11.5px;margin-bottom:12px;">
-              ${OTA_STAGES.map(([id, zh, en]) => `<span data-stage="${id}" style="padding:3px 9px;border-radius:999px;background:rgba(127,127,127,0.14);">${L(zh, en)}</span>`).join('<span style="align-self:center;opacity:0.6;">›</span>')}
-            </div>
-            <div style="display:flex;align-items:baseline;gap:12px;">
-              <span id="ota-percent" style="font-size:36px;font-weight:800;line-height:1;">0%</span>
-              <span id="ota-stage-label" class="text-muted" style="font-size:13px;"></span>
-            </div>
-            <div style="height:10px;border-radius:999px;background:rgba(127,127,127,0.18);overflow:hidden;margin:12px 0 8px;">
-              <div id="ota-bar" style="height:100%;width:0%;border-radius:999px;background:linear-gradient(90deg,#3b82f6,#8b5cf6);transition:width 0.25s ease;"></div>
-            </div>
-            <div id="ota-meta" class="text-muted" style="font-size:12.5px;min-height:18px;"></div>
-            <div id="ota-message" style="font-size:12.5px;margin-top:4px;min-height:18px;"></div>
-            <div class="flex-row" style="gap:10px;align-items:center;margin-top:12px;">
-              <button class="btn btn-glass btn-sm" id="ota-abort">${L('取消', 'Cancel')}</button>
-              <button class="btn btn-gold btn-sm" id="ota-close" style="display:none;">${L('关闭', 'Close')}</button>
-              <span class="text-muted" style="font-size:11.5px;">${L('关闭窗口不会中断下载，后台继续', 'Closing this window does not stop the download')}</span>
-            </div>`,
-          onMount(b) {
-            const render = (prog) => {
-              if (!b.isConnected) return;
-              const idx = OTA_STAGES.findIndex(([id]) => id === prog.stage);
-              b.querySelectorAll('#ota-steps [data-stage]').forEach((el, i) => {
-                const id = el.getAttribute('data-stage');
-                // Source-mode staged finish: backup/install never ran, mark
-                // them skipped instead of pretending they completed.
-                const skipped = prog.stage === 'done' && prog.staged === true
-                  && (id === 'backing-up' || id === 'installing');
-                const active = i === idx;
-                const complete = idx >= 0 && i < idx && !skipped;
-                el.style.background = active
-                  ? 'linear-gradient(90deg,#3b82f6,#8b5cf6)'
-                  : complete ? 'rgba(99,102,241,0.35)' : 'rgba(127,127,127,0.14)';
-                el.style.color = active ? '#fff' : '';
-                el.style.fontWeight = active ? '700' : '400';
-                el.style.opacity = skipped ? '0.45' : '1';
-                el.style.textDecoration = skipped ? 'line-through' : 'none';
-                if (skipped) el.title = L('源码运行已暂存，未自动替换', 'Staged (source mode), not replaced automatically');
-              });
-              const pctEl = b.querySelector('#ota-percent');
-              const bar = b.querySelector('#ota-bar');
-              if (prog.stage === 'downloading' && prog.percent == null) {
-                pctEl.textContent = '…';
-                bar.classList.add('jovqo-ota-indeterminate');
-                bar.style.width = '32%';
-              } else {
-                const pct = Math.max(0, Math.min(100, prog.percent || 0));
-                pctEl.textContent = Math.floor(pct) + '%';
-                bar.classList.remove('jovqo-ota-indeterminate');
-                bar.style.width = pct + '%';
+            <div class="jovqo-modal" style="max-width:620px;width:92vw;">
+              <div class="jovqo-modal-header">
+                <h3 id="ota-overlay-title" style="font-size:16px;color:var(--gold-300);"></h3>
+              </div>
+              <div style="padding:4px 2px 2px;">
+                <div id="ota-steps" style="display:flex;gap:4px;flex-wrap:wrap;font-size:11.5px;margin-bottom:12px;">
+                  ${OTA_STAGES.map(([id, zh, en]) => `<span data-stage="${id}" style="padding:3px 9px;border-radius:999px;background:rgba(127,127,127,0.14);">${L(zh, en)}</span>`).join('<span style="align-self:center;opacity:0.6;">›</span>')}
+                </div>
+                <div style="display:flex;align-items:baseline;gap:12px;">
+                  <span id="ota-percent" style="font-size:36px;font-weight:800;line-height:1;">0%</span>
+                  <span id="ota-stage-label" class="text-muted" style="font-size:13px;"></span>
+                </div>
+                <div style="height:10px;border-radius:999px;background:rgba(127,127,127,0.18);overflow:hidden;margin:12px 0 8px;">
+                  <div id="ota-bar" style="height:100%;width:0%;border-radius:999px;background:linear-gradient(90deg,#3b82f6,#8b5cf6);transition:width 0.25s ease;"></div>
+                </div>
+                <div id="ota-meta" class="text-muted" style="font-size:12.5px;min-height:18px;"></div>
+                <div id="ota-message" style="font-size:12.5px;margin-top:4px;min-height:18px;word-break:break-word;"></div>
+                <div class="flex-row" style="gap:10px;align-items:center;margin-top:12px;flex-wrap:wrap;">
+                  <button class="btn btn-glass btn-sm" id="ota-abort">${L('取消下载', 'Cancel download')}</button>
+                  <button class="btn btn-glass btn-sm" id="ota-hide">${L('后台运行', 'Run in background')}</button>
+                  <button class="btn btn-gold btn-sm" id="ota-close" style="display:none;">${L('关闭', 'Close')}</button>
+                  <span class="text-muted" style="font-size:11.5px;">${L('隐藏窗口不会中断下载，后台继续', 'Hiding this window does not stop the download')}</span>
+                </div>
+              </div>
+            </div>`;
+          // Backdrop click deliberately does NOT close a running update.
+          el.querySelector('#ota-hide').onclick = () => hideOtaOverlay();
+          el.querySelector('#ota-close').onclick = () => {
+            otaUi.finishedStage = null; // acknowledged: allow re-check
+            hideOtaOverlay();
+          };
+          el.querySelector('#ota-abort').onclick = async () => {
+            if (!otaUi.running || otaUi.cancelling) return;
+            otaUi.cancelling = true;
+            otaUi.message = L('正在取消…', 'Cancelling…');
+            renderOtaProgress(otaUi.prog, true);
+            try {
+              const r = await JOVQO.api('/api/ota/cancel', { method: 'POST', body: {} });
+              if (r && r.ok === false) {
+                otaUi.cancelling = false;
+                otaUi.message = L('取消未生效', 'Cancel did not take effect')
+                  + (r.reason ? ' (' + r.reason + ')' : '');
+                renderOtaProgress(otaUi.prog, true);
               }
-              if (prog.stage === 'failed' || prog.stage === 'cancelled') {
-                bar.style.background = 'linear-gradient(90deg,#ef4444,#f97316)';
-              }
-              const stageRow = OTA_STAGES[idx];
-              b.querySelector('#ota-stage-label').textContent = stageRow
-                ? L(stageRow[1], stageRow[2]) + (prog.version ? ' · v' + prog.version : '')
-                : (prog.stage === 'cancelled' ? L('已取消', 'Cancelled')
-                  : prog.stage === 'failed' ? L('更新失败', 'Update failed') : '');
-              const meta = [];
-              if (prog.downloaded != null) {
-                meta.push(otaFmtBytes(prog.downloaded) + ' / ' + otaFmtBytes(prog.total));
-              }
-              if (prog.stage === 'downloading' && prog.speed != null) {
-                meta.push((prog.speed / 1024 / 1024).toFixed(2) + ' MB/s');
-                meta.push(L('剩余 ', 'left ') + otaFmtEta(prog.eta));
-              }
-              b.querySelector('#ota-meta').textContent = meta.join(' · ');
-              const msg = JOVQO.lang() === 'en' ? prog.messageEn : prog.messageZh;
-              if (msg) b.querySelector('#ota-message').textContent = msg;
-            };
-            const finish = (prog, toastMsg, toastType) => {
-              if (finished) return;
-              finished = true;
-              if (pollTimer) clearInterval(pollTimer);
-              if (prog) render(prog);
-              const abortBtn = b.querySelector('#ota-abort');
-              const closeBtn = b.querySelector('#ota-close');
-              if (abortBtn) abortBtn.style.display = 'none';
-              if (closeBtn) {
-                closeBtn.style.display = '';
-                closeBtn.onclick = () => JOVQO.closeModal();
-              }
-              if (toastMsg) JOVQO.toast(toastMsg, toastType || 'success');
-            };
-            const poll = async () => {
-              try {
-                const r = await JOVQO.api('/api/ota/progress');
-                const prog = r.progress || {};
-                render(prog);
-                if (!applyPromise && !prog.running
-                    && ['done', 'failed', 'cancelled'].includes(prog.stage)) {
-                  finish(prog, null);
-                }
-              } catch (_) { /* server restarting after update: keep last view */ }
-            };
-            poll();
-            pollTimer = setInterval(poll, 300);
-            // Stop polling if the modal is closed (download keeps running
-            // server-side; reopening via the OTA button resumes the view).
-            const watchClose = setInterval(() => {
-              if (!b.isConnected) {
-                clearInterval(watchClose);
-                if (pollTimer) clearInterval(pollTimer);
-              }
-            }, 500);
-            b.querySelector('#ota-abort').onclick = async (ev) => {
-              ev.target.disabled = true;
-              ev.target.textContent = L('正在取消…', 'Cancelling…');
-              try { await JOVQO.api('/api/ota/cancel', { method: 'POST', body: {} }); }
-              catch (_) { /* apply result decides */ }
-            };
-            if (applyPromise) {
-              applyPromise.then(async (applied) => {
-                let prog = null;
-                try { prog = (await JOVQO.api('/api/ota/progress')).progress; } catch (_) {}
-                if (applied && applied.ok) {
-                  finish(prog || { stage: 'done', percent: 100, version: applied.version },
-                    (JOVQO.lang() === 'en' ? applied.messageEn : applied.messageZh)
-                    || L('校验通过，正在重启并更新…', 'Verified. Restarting to update…'), 'success');
-                } else if (applied && applied.cancelled) {
-                  finish(prog || { stage: 'cancelled' },
-                    L('已取消下载，未做任何更改', 'Download cancelled; nothing was changed'), 'info');
-                } else {
-                  finish(prog || { stage: 'failed' },
-                    (JOVQO.lang() === 'en' ? applied.messageEn : applied.messageZh)
-                    || L('更新失败，未做任何更改', 'Update failed; nothing was changed'), 'error');
-                }
-              }).catch(async (err) => {
-                let prog = null;
-                try { prog = (await JOVQO.api('/api/ota/progress')).progress; } catch (_) {}
-                finish(prog || { stage: 'failed' }, err.message, 'error');
-              });
+              // ok: server AbortController fires; apply result/poll decides.
+            } catch (err) {
+              otaUi.cancelling = false;
+              otaUi.message = L('取消未生效', 'Cancel did not take effect')
+                + (err && err.message ? ': ' + err.message : '');
+              renderOtaProgress(otaUi.prog, true);
             }
-          }
+          };
+          otaUi.el = el; // strong reference: survives re-renders/modals
+        }
+        if (!otaUi.el.isConnected) document.body.appendChild(otaUi.el);
+        return otaUi.el;
+      }
+      function showOtaOverlay() {
+        const el = ensureOtaOverlay();
+        otaUi.hiddenByUser = false;
+        el.style.display = 'flex';
+      }
+      function hideOtaOverlay() {
+        otaUi.hiddenByUser = true;
+        if (otaUi.el) otaUi.el.style.display = 'none';
+      }
+      function paintOtaProgress(prog) {
+        otaUi.lastPaintAt = Date.now();
+        const el = ensureOtaOverlay(); // re-attach if anything removed it
+        if (!otaUi.hiddenByUser) el.style.display = 'flex';
+        const prev = otaUi.prog;
+        const next = { ...prev, ...prog };
+        // Percent never goes backwards on out-of-order/stale snapshots,
+        // except a genuine mirror-source restart (sourceReset).
+        if (prog.percent != null && prev.percent != null && !prog.sourceReset) {
+          next.percent = Math.max(prev.percent, prog.percent);
+        }
+        otaUi.prog = next;
+        prog = next;
+        el.querySelector('#ota-overlay-title').textContent =
+          L('正在更新', 'Updating') + (otaUi.version ? ' v' + otaUi.version : '');
+        const idx = OTA_STAGES.findIndex(([id]) => id === prog.stage);
+        el.querySelectorAll('#ota-steps [data-stage]').forEach((chip, i) => {
+          const id = chip.getAttribute('data-stage');
+          const skipped = prog.stage === 'done' && prog.staged === true
+            && (id === 'backing-up' || id === 'installing');
+          const active = i === idx;
+          const complete = idx >= 0 && i < idx && !skipped;
+          chip.style.background = active
+            ? 'linear-gradient(90deg,#3b82f6,#8b5cf6)'
+            : complete ? 'rgba(99,102,241,0.35)' : 'rgba(127,127,127,0.14)';
+          chip.style.color = active ? '#fff' : '';
+          chip.style.fontWeight = active ? '700' : '400';
+          chip.style.opacity = skipped ? '0.45' : '1';
+          chip.style.textDecoration = skipped ? 'line-through' : 'none';
+          if (skipped) chip.title = L('源码运行已暂存，未自动替换', 'Staged (source mode), not replaced automatically');
         });
+        const pctEl = el.querySelector('#ota-percent');
+        const bar = el.querySelector('#ota-bar');
+        if (prog.stage === 'downloading' && prog.percent == null) {
+          pctEl.textContent = '…';
+          bar.classList.add('jovqo-ota-indeterminate');
+          bar.style.width = '32%';
+        } else {
+          const pct = Math.max(0, Math.min(100, prog.percent || 0));
+          pctEl.textContent = Math.floor(pct) + '%';
+          bar.classList.remove('jovqo-ota-indeterminate');
+          bar.style.width = pct + '%';
+        }
+        bar.style.background = (prog.stage === 'failed' || prog.stage === 'cancelled')
+          ? 'linear-gradient(90deg,#ef4444,#f97316)'
+          : 'linear-gradient(90deg,#3b82f6,#8b5cf6)';
+        const stageRow = OTA_STAGES[idx];
+        el.querySelector('#ota-stage-label').textContent = stageRow
+          ? L(stageRow[1], stageRow[2]) + (otaUi.version ? ' · v' + otaUi.version : '')
+          : (prog.stage === 'cancelled' ? L('已取消', 'Cancelled')
+            : prog.stage === 'failed' ? L('更新失败', 'Update failed') : '');
+        const meta = [];
+        if (prog.downloaded != null) {
+          meta.push(otaFmtBytes(prog.downloaded) + ' / ' + otaFmtBytes(prog.total));
+        }
+        if (prog.stage === 'downloading' && prog.speed != null) {
+          meta.push((prog.speed / 1024 / 1024).toFixed(2) + ' MB/s');
+          meta.push(L('剩余 ', 'left ') + otaFmtEta(prog.eta));
+        }
+        el.querySelector('#ota-meta').textContent = meta.join(' · ');
+        const msg = otaUi.message
+          || (JOVQO.lang() === 'en' ? prog.messageEn : prog.messageZh);
+        if (msg) el.querySelector('#ota-message').textContent = msg;
+        const abortBtn = el.querySelector('#ota-abort');
+        abortBtn.style.display = otaUi.running ? '' : 'none';
+        abortBtn.disabled = otaUi.cancelling;
+        abortBtn.textContent = otaUi.cancelling
+          ? L('正在取消…', 'Cancelling…') : L('取消下载', 'Cancel download');
+        el.querySelector('#ota-hide').style.display = otaUi.running ? '' : 'none';
+        el.querySelector('#ota-close').style.display = otaUi.running ? 'none' : '';
+      }
+      // Throttle paints to ~10/s; terminal stages are never delayed.
+      function renderOtaProgress(prog, force) {
+        const terminal = ['done', 'failed', 'cancelled'].includes(prog.stage);
+        const wait = 100 - (Date.now() - otaUi.lastPaintAt);
+        if (force || terminal || wait <= 0) {
+          if (otaUi.paintTimer) { clearTimeout(otaUi.paintTimer); otaUi.paintTimer = null; }
+          otaUi.pendingProg = null;
+          paintOtaProgress(prog);
+          return;
+        }
+        otaUi.pendingProg = prog;
+        if (!otaUi.paintTimer) {
+          otaUi.paintTimer = setTimeout(() => {
+            otaUi.paintTimer = null;
+            if (otaUi.pendingProg) {
+              const p = otaUi.pendingProg; otaUi.pendingProg = null;
+              paintOtaProgress(p);
+            }
+          }, wait);
+        }
+      }
+      function stopOtaPolling() {
+        if (otaUi.pollTimer) { clearInterval(otaUi.pollTimer); otaUi.pollTimer = null; }
+        if (otaUi.watchdog) { clearInterval(otaUi.watchdog); otaUi.watchdog = null; }
+      }
+      // Terminal state: always re-show with the reason, even if hidden.
+      function finishOtaUi(stage, message, toastType) {
+        if (otaUi.finishedStage) return;
+        otaUi.running = false;
+        otaUi.cancelling = false;
+        otaUi.finishedStage = stage;
+        otaUi.message = message || '';
+        stopOtaPolling();
+        showOtaOverlay();
+        renderOtaProgress({ ...otaUi.prog, stage,
+          percent: stage === 'done' ? 100 : otaUi.prog.percent }, true);
+        if (message) JOVQO.toast(message, toastType || 'success');
+      }
+      function startOtaPolling(hasApplyPromise) {
+        stopOtaPolling();
+        const poll = async () => {
+          if (otaUi.pollInFlight || !otaUi.running) return;
+          otaUi.pollInFlight = true;
+          const seq = ++otaUi.pollSeq;
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 5000);
+          try {
+            const r = await JOVQO.api('/api/ota/progress', { signal: controller.signal });
+            if (seq !== otaUi.pollSeq || !otaUi.running) return; // stale reply
+            otaUi.pollFailures = 0;
+            if (!otaUi.cancelling) otaUi.message = '';
+            const prog = r.progress || {};
+            if (prog.version) otaUi.version = prog.version;
+            renderOtaProgress(prog);
+            if (!hasApplyPromise && !prog.running
+                && ['done', 'failed', 'cancelled'].includes(prog.stage)) {
+              finishOtaUi(prog.stage,
+                (JOVQO.lang() === 'en' ? prog.messageEn : prog.messageZh) || '',
+                prog.stage === 'done' ? 'success' : prog.stage === 'failed' ? 'error' : 'info');
+            }
+          } catch (_) {
+            // Never silent: a frozen bar must say it lost the server
+            // (e.g. it is restarting to apply the update) and retry.
+            otaUi.pollFailures += 1;
+            if (otaUi.running && !otaUi.cancelling) {
+              otaUi.message = L('与本地服务连接中断，正在重连…（第 ',
+                'Lost connection to the local service, reconnecting… (attempt ')
+                + otaUi.pollFailures + L(' 次，下载可能仍在后台进行）',
+                '; the download may still be running)');
+              renderOtaProgress(otaUi.prog, true);
+            }
+          } finally {
+            clearTimeout(timer);
+            otaUi.pollInFlight = false;
+          }
+        };
+        poll();
+        otaUi.pollTimer = setInterval(poll, 400);
+        otaUi.watchdog = setInterval(() => {
+          if (otaUi.running) ensureOtaOverlay(); // self-heal if removed
+        }, 500);
+      }
+      // Show first (synchronously), fetch second: callers must invoke
+      // this before starting any apply request.
+      function beginOtaProgress(version, total) {
+        otaUi.running = true;
+        otaUi.cancelling = false;
+        otaUi.finishedStage = null;
+        otaUi.version = version || null;
+        otaUi.message = '';
+        otaUi.pollFailures = 0;
+        otaUi.prog = { stage: 'checking', percent: 0, downloaded: 0,
+          total: total || null, speed: null, eta: null };
+        showOtaOverlay();
+        renderOtaProgress(otaUi.prog, true);
       }
 
       document.getElementById('btn-ota').onclick = async () => {
         const btn = document.getElementById('btn-ota');
-        // A download already running in the background: reopen its progress.
+        if (otaUi.running || otaUi.finishedStage) {
+          showOtaOverlay();
+          renderOtaProgress(otaUi.prog, true);
+          return;
+        }
+        // A download already running server-side (e.g. page reloaded):
+        // reopen its live progress instead of starting a second check.
         try {
           const r = await JOVQO.api('/api/ota/progress');
           if (r.progress && r.progress.running) {
-            showOtaProgressModal(r.progress.version, null);
+            beginOtaProgress(r.progress.version, r.progress.total);
+            renderOtaProgress(r.progress, true);
+            startOtaPolling(false);
             return;
           }
         } catch (_) { /* fall through to check */ }
@@ -504,7 +635,8 @@
         if (res.status === 'latest') { JOVQO.toast(L('已是最新版本', 'You are on the latest version') + ' (v' + (res.latestVersion || res.currentVersion) + ')', 'success'); return; }
         if (res.status === 'no_release') { JOVQO.toast(L('暂无已发布的版本', 'No published release yet')); return; }
         if (res.status !== 'update' || !res.update) {
-          JOVQO.toast((JOVQO.lang() === 'en' ? res.messageEn : res.message) || L('检查更新失败', 'Update check failed'), 'error');
+          JOVQO.toast(((JOVQO.lang() === 'en' ? res.messageEn : res.message) || L('检查更新失败', 'Update check failed'))
+            + (res.reason ? ' (' + res.reason + ')' : ''), 'error');
           return;
         }
         const u = res.update;
@@ -522,9 +654,46 @@
             </div>`,
           onMount(b) {
             b.querySelector('#ota-cancel').onclick = () => JOVQO.closeModal();
-            b.querySelector('#ota-confirm').onclick = () => {
-              const applyPromise = JOVQO.api('/api/ota/apply', { method: 'POST', body: { confirm: true, version: u.version } });
-              showOtaProgressModal(u.version, applyPromise);
+            b.querySelector('#ota-confirm').onclick = (ev) => {
+              if (otaUi.running) { showOtaOverlay(); return; }
+              ev.target.disabled = true;
+              b.querySelector('#ota-cancel').disabled = true;
+              // Confirm closes first, progress overlay opens
+              // synchronously, and only THEN does the apply request go
+              // out — the user always sees the bar immediately.
+              JOVQO.closeModal();
+              beginOtaProgress(u.version, u.size || null);
+              const applyPromise = JOVQO.api('/api/ota/apply',
+                { method: 'POST', body: { confirm: true, version: u.version } });
+              startOtaPolling(true);
+              const settle = async (applied, err) => {
+                let prog = null;
+                try { prog = (await JOVQO.api('/api/ota/progress')).progress; } catch (_) {}
+                if (prog) otaUi.prog = { ...otaUi.prog, ...prog };
+                if (applied && applied.ok) {
+                  finishOtaUi('done',
+                    (JOVQO.lang() === 'en' ? applied.messageEn : applied.messageZh)
+                    || L('校验通过，正在重启并更新…', 'Verified. Restarting to update…'), 'success');
+                } else if (applied && applied.cancelled) {
+                  finishOtaUi('cancelled',
+                    (JOVQO.lang() === 'en' ? applied.messageEn : applied.messageZh)
+                    || L('已取消下载，未做任何更改', 'Download cancelled; nothing was changed'), 'info');
+                } else {
+                  const detail = err && err.message ? err.message
+                    : (applied && (JOVQO.lang() === 'en'
+                        ? (applied.messageEn || applied.errorEn)
+                        : (applied.messageZh || applied.errorZh)))
+                      || (applied && applied.error) || '';
+                  const reason = (applied && applied.reason)
+                    || (err && err.data && err.data.reason) || '';
+                  finishOtaUi('failed',
+                    (detail || L('更新失败，未做任何更改', 'Update failed; nothing was changed'))
+                    + (reason ? ' (' + reason + ')' : ''), 'error');
+                }
+              };
+              applyPromise.then(
+                (applied) => settle(applied, null),
+                (err) => settle(err && err.data ? err.data : null, err));
             };
           }
         });
@@ -600,16 +769,16 @@
           bodyHtml: `
             <p class="text-muted" style="font-size:12.5px;margin-top:0;">${L('Windows 用户下载 .exe 后直接双击即可启动并自动打开浏览器，无需安装 Node.js。', 'Windows users can double-click the standalone .exe directly — no Node.js installation or manual commands required.')}</p>
             <div class="flex-col" style="gap:10px;">
-              <a class="glass-card interactive flex-between" style="padding:13px 15px;border-color:rgba(212,175,55,0.45);" href="/dist/JOVQO-Ecosystem-v1.0.3-win64.exe" download>
-                <div><strong class="text-gold">JOVQO-Ecosystem-v1.0.3-win64.exe</strong><div class="text-muted" style="font-size:12px;">${L('Windows x64 独立双击执行档（免 Node · 含真实 pnputil 驱动安装与 IMAP 收信）', 'Windows x64 standalone double-click executable (no Node · real pnputil & IMAP)')}</div></div>
+              <a class="glass-card interactive flex-between" style="padding:13px 15px;border-color:rgba(212,175,55,0.45);" href="/dist/JOVQO-Ecosystem-v1.0.4-win64.exe" download>
+                <div><strong class="text-gold">JOVQO-Ecosystem-v1.0.4-win64.exe</strong><div class="text-muted" style="font-size:12px;">${L('Windows x64 独立双击执行档（免 Node · 含真实 pnputil 驱动安装与 IMAP 收信）', 'Windows x64 standalone double-click executable (no Node · real pnputil & IMAP)')}</div></div>
                 <span class="btn btn-gold btn-sm">${L('下载 EXE', 'Download')}</span>
               </a>
-              <a class="glass-card interactive flex-between" style="padding:13px 15px;" href="/dist/JOVQO-Ecosystem-v1.0.3-runnable.zip" download>
-                <div><strong class="text-gold">JOVQO-Ecosystem-v1.0.3-runnable.zip</strong><div class="text-muted" style="font-size:12px;">${L('完整可运行包（含 win64.exe + Linux 原生档 + Node 后端）', 'Complete runnable bundle (win64.exe + Linux binary + Node backend)')}</div></div>
+              <a class="glass-card interactive flex-between" style="padding:13px 15px;" href="/dist/JOVQO-Ecosystem-v1.0.4-runnable.zip" download>
+                <div><strong class="text-gold">JOVQO-Ecosystem-v1.0.4-runnable.zip</strong><div class="text-muted" style="font-size:12px;">${L('完整可运行包（含 win64.exe + Linux 原生档 + Node 后端）', 'Complete runnable bundle (win64.exe + Linux binary + Node backend)')}</div></div>
                 <span class="btn btn-glass btn-sm">${L('下载 ZIP', 'Download')}</span>
               </a>
-              <a class="glass-card interactive flex-between" style="padding:13px 15px;" href="/dist/JOVQO-Ecosystem-v1.0.3-source.zip" download>
-                <div><strong class="text-jade">JOVQO-Ecosystem-v1.0.3-source.zip</strong><div class="text-muted" style="font-size:12px;">${L('纯净全量源码包（Go 原生 EXE 源码 + Node 后端 + 6 客户端前端）', 'Clean full source archive (Go native exe + Node backend + 6 clients)')}</div></div>
+              <a class="glass-card interactive flex-between" style="padding:13px 15px;" href="/dist/JOVQO-Ecosystem-v1.0.4-source.zip" download>
+                <div><strong class="text-jade">JOVQO-Ecosystem-v1.0.4-source.zip</strong><div class="text-muted" style="font-size:12px;">${L('纯净全量源码包（Go 原生 EXE 源码 + Node 后端 + 6 客户端前端）', 'Clean full source archive (Go native exe + Node backend + 6 clients)')}</div></div>
                 <span class="btn btn-jade btn-sm">${L('下载源码', 'Source')}</span>
               </a>
             </div>

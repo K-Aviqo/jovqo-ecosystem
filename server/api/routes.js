@@ -81,6 +81,17 @@ function otaResetState(version) {
     startedAt: new Date().toISOString(), updatedAt: new Date().toISOString()
   };
 }
+// Terminal OTA state must always carry stage+reason+message: polling
+// clients render exactly this, so a failure that only flips
+// running=false would leave the progress bar frozen mid-download.
+function otaSetTerminal(stage, reason, messageZh, messageEn) {
+  otaState.running = false;
+  otaState.stage = stage;
+  otaState.reason = reason || null;
+  if (messageZh) otaState.messageZh = messageZh;
+  if (messageEn) otaState.messageEn = messageEn;
+  otaState.updatedAt = new Date().toISOString();
+}
 
 const USER_AGENT = 'JOVQO-Ecosystem/1.0 (Zero-Telemetry Open Client; Author JOVQO)';
 let lastNominatimTs = 0;
@@ -1817,31 +1828,33 @@ async function handleApi(req, res, parsedUrl) {
         });
         if (check.status !== 'update') {
           const cancelled = check.reason === 'cancelled';
-          otaState.running = false;
-          if (!cancelled) {
-            otaState.stage = 'failed';
-            otaState.reason = check.status;
-          }
-          otaState.updatedAt = new Date().toISOString();
           if (cancelled) {
+            otaSetTerminal('cancelled', 'cancelled',
+              '已取消更新，未做任何更改。', 'Update cancelled; nothing was changed.');
             return sendJson(res, 200, {
               ok: false, cancelled: true, reason: 'cancelled',
-              messageZh: '已取消更新，未做任何更改。',
-              messageEn: 'Update cancelled; nothing was changed.',
+              messageZh: otaState.messageZh, messageEn: otaState.messageEn,
               progress: otaProgressSnapshot()
             });
           }
-          return sendJson(res, 409, { ok: false, refused: true, reason: check.status, check });
+          otaSetTerminal('failed', check.status,
+            check.message || '检查更新失败，未做任何更改。',
+            check.messageEn || 'Update check failed; nothing was changed.');
+          return sendJson(res, 409, {
+            ok: false, refused: true, reason: check.status, check,
+            messageZh: otaState.messageZh, messageEn: otaState.messageEn,
+            progress: otaProgressSnapshot()
+          });
         }
         if (body.version && body.version !== check.update.version) {
-          otaState.running = false;
-          otaState.stage = 'failed';
-          otaState.reason = 'version_mismatch';
-          otaState.updatedAt = new Date().toISOString();
+          otaSetTerminal('failed', 'version_mismatch',
+            `确认的版本与最新版本不一致 (v${check.update.version})，请重新检查。`,
+            `Confirmed version does not match latest (v${check.update.version}); check again.`);
           return sendJson(res, 409, {
             ok: false, refused: true, reason: 'version_mismatch',
-            errorZh: `确认的版本与最新版本不一致 (v${check.update.version})，请重新检查。`,
-            errorEn: `Confirmed version does not match latest (v${check.update.version}); check again.`
+            errorZh: otaState.messageZh, errorEn: otaState.messageEn,
+            messageZh: otaState.messageZh, messageEn: otaState.messageEn,
+            progress: otaProgressSnapshot()
           });
         }
         otaState.version = check.update.version;
@@ -1853,26 +1866,34 @@ async function handleApi(req, res, parsedUrl) {
             onProgress: otaApplyProgressEvent, signal: controller.signal
           });
         } catch (err) {
-          otaState.running = false;
-          otaState.updatedAt = new Date().toISOString();
           if (ota.isAbortError(err)) {
-            // ota module already emitted the 'cancelled' stage event.
+            // ota module already emitted the 'cancelled' stage event;
+            // restate it terminally so pollers never see a frozen bar.
+            otaSetTerminal('cancelled', 'cancelled',
+              '已取消下载，未做任何更改。', 'Download cancelled; nothing was changed.');
             return sendJson(res, 200, {
               ok: false, cancelled: true, reason: 'cancelled',
-              messageZh: '已取消下载，未做任何更改。',
-              messageEn: 'Download cancelled; nothing was changed.',
+              messageZh: otaState.messageZh, messageEn: otaState.messageEn,
               progress: otaProgressSnapshot()
             });
           }
-          return sendJson(res, 502, { ok: false, reason: 'download_failed', error: err.message });
+          otaSetTerminal('failed', 'download_failed',
+            '下载失败：' + err.message, 'Download failed: ' + err.message);
+          return sendJson(res, 502, {
+            ok: false, reason: 'download_failed', error: err.message,
+            messageZh: otaState.messageZh, messageEn: otaState.messageEn,
+            progress: otaProgressSnapshot()
+          });
         }
         if (!downloaded) {
-          otaState.running = false;
-          otaState.updatedAt = new Date().toISOString();
+          otaSetTerminal('failed', 'checksum_failed',
+            'SHA-256 校验失败，更新包已删除，未做任何更改。',
+            'SHA-256 verification failed; package deleted, nothing changed.');
           return sendJson(res, 422, {
             ok: false, reason: 'checksum_failed',
-            errorZh: 'SHA-256 校验失败，更新包已删除，未做任何更改。',
-            errorEn: 'SHA-256 verification failed; package deleted, nothing changed.'
+            errorZh: otaState.messageZh, errorEn: otaState.messageEn,
+            messageZh: otaState.messageZh, messageEn: otaState.messageEn,
+            progress: otaProgressSnapshot()
           });
         }
         // Packaged executable (not plain node): replace it via the updater
@@ -1893,9 +1914,16 @@ async function handleApi(req, res, parsedUrl) {
             signal: controller.signal,
             version: downloaded.version
           });
-          otaState.running = false;
           otaState.staged = false;
-          otaState.updatedAt = new Date().toISOString();
+          if (!applied.ok) {
+            otaSetTerminal(applied.cancelled ? 'cancelled' : 'failed',
+              applied.reason || (applied.cancelled ? 'cancelled' : 'apply_failed'),
+              applied.message || '更新失败，未做任何更改。',
+              applied.messageEn || 'Update failed; nothing was changed.');
+          } else {
+            otaState.running = false;
+            otaState.updatedAt = new Date().toISOString();
+          }
           if (applied.ok) {
             // 'installing' was emitted; backup/replace run after exit.
             otaState.percent = 100;

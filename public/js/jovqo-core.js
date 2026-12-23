@@ -9,7 +9,7 @@
   const JOVQO = {
     BRAND: 'JOVQO',
     AUTHOR: 'JOVQO',
-    VERSION: '1.0.3',
+    VERSION: '1.0.4',
 
     PRODUCTS: [
       {
@@ -191,6 +191,7 @@
           opts.body = JSON.stringify(options.body);
         }
       }
+      if (options.signal) opts.signal = options.signal; // AbortController
       const res = await fetch(endpoint, opts);
       const ct = res.headers.get('content-type') || '';
       const data = ct.includes('application/json') ? await res.json() : await res.text();
