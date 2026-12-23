@@ -7,14 +7,22 @@
  *   checkLatest()      -> latest GitHub Release WITHOUT the REST API (the
  *                         unauthenticated API rate limit, 60 req/hour/IP,
  *                         made checks fail with HTTP 403); reports
- *                         update/latest/no_release/error. Order:
- *                         (a) GET github.com/<repo>/releases/latest without
+ *                         update/latest/no_release/error. Order (mirrors
+ *                         FIRST, direct LAST — direct github.com from
+ *                         mainland China without a VPN times out and must
+ *                         never gate the check):
+ *                         (a) the releases.atom feed via each mirror prefix;
+ *                         (b) if every mirror fails, the check-only
+ *                         ota.json manifest via jsDelivr, then via
+ *                         jovqo.pages.dev ({"version":"x.y.z"}; check
+ *                         only — downloads never come from a manifest);
+ *                         (c) if that fails too, GET
+ *                         github.com/<repo>/releases/latest direct without
  *                         following the redirect — the Location header
- *                         carries .../releases/tag/vX.Y.Z;
- *                         (b) if that fails, the releases.atom feed via
- *                         mirror prefixes (mirrors do not preserve the
- *                         /latest redirect, so they are never used for it);
- *                         (c) releases.atom direct as the last resort.
+ *                         carries .../releases/tag/vX.Y.Z (mirrors do not
+ *                         preserve that redirect, so they are never used
+ *                         for it);
+ *                         (d) releases.atom direct as the last resort.
  *                         The asset name is built from
  *                         opts.assetNameTemplate (default
  *                         '{repoName}-windows-v{version}.zip', the CI naming
@@ -51,21 +59,48 @@
  *   Windows-script mode emits 'installing' only: backup/replace happen in
  *   the updater script after exit, so no 'done' is claimed before it runs.
  *
- * Mirror fallback (mainland China, no VPN needed):
- *   GitHub is often slow/blocked. github.com URLs (the atom feed, the
- *   asset and its .sha256) are therefore tried in order:
- *   direct -> gh-proxy.com -> gh-proxy.org -> ghfast.top, by prefixing the
- *   full original URL — except checkLatest's /releases/latest redirect
- *   probe, which is direct-only (mirrors break that redirect) and falls
- *   back to mirrored atom, then direct atom. Check attempts use a short
- *   hard timeout (~8s);
+ * Mirror-first fallback (mainland China, no VPN needed):
+ *   Direct github.com is often slow/blocked there, and trying it first
+ *   burned the whole check on a dead connection. Every github.com URL
+ *   (the atom feed, the asset and its .sha256) is therefore tried
+ *   MIRRORS FIRST, DIRECT LAST, by prefixing the full original URL:
+ *   gh-proxy.com -> gh-proxy.org -> direct. (Mirror content
+ *   re-verified 2026-12-23: only these two mirrors serve a
+ *   legitimate releases.atom; every other previously listed mirror
+ *   has been removed.)
+ *   checkLatest's chain is: mirrored releases.atom (each mirror) ->
+ *   ota.json manifest, check only (jsDelivr -> jovqo.pages.dev) ->
+ *   direct /releases/latest redirect probe -> direct releases.atom.
+ *   Per-source timeouts: mirrors <= 8s, manifest <= 5s each,
+ *   direct <= 3s — a hard deadline
+ *   for check/.sha256 fetches, and a socket-stall (inactivity) timeout
+ *   for the asset download itself, so a slow-but-progressing download
+ *   is never cut off by total elapsed time;
  *   network errors, timeouts and HTTP 403/429/5xx (and 404, unless every
  *   source 404s) fall through to the next source. Downloads restart from
  *   byte 0 on the next source after a failure/interruption (progress
  *   resets, event.source names the source, sourceReset flags a switch).
  *   opts.mirrorPrefixes replaces the prefix list (tests/custom mirrors);
- *   opts.noMirrors=true disables fallback. Results carry `source` and,
+ *   opts.noMirrors=true disables mirror prefixes;
+ *   opts.manifestSources replaces the manifest list (tests/dummy);
+ *   opts.noManifest=true disables the manifest fallback.
+ *   Results carry `source` and,
  *   on total failure, an `attempts` summary.
+ *
+ * Proxy behaviour (verified in both callers, 2026-12-23):
+ *   OTA traffic must NOT inherit a system/environment proxy — with a
+ *   VPN/proxy off (or a stale proxy left configured) that is exactly
+ *   what breaks updates. This module uses Node https/http directly
+ *   with `agent: false` on every request: Node does not read
+ *   HTTP_PROXY/HTTPS_PROXY/ALL_PROXY or the OS system proxy, and
+ *   agent:false also bypasses any globalAgent a host app may have
+ *   replaced with a proxy agent. JOVQO Browser calls this from the
+ *   Electron main process (window-manager ota:check/ota:apply) — it
+ *   does NOT go through Electron session/net (session.fromPartition
+ *   serves browser tabs only; no setProxy/net.request anywhere), so
+ *   Chromium proxy settings cannot affect OTA. JOVQO Ecosystem calls
+ *   it from its Node server (server/api/routes.js). The mirror hosts
+ *   are contacted directly, by design.
  *
  * Security notes:
  *   - Mirrors are transport only; verification is NOT relaxed. The .sha256
@@ -96,21 +131,27 @@ const MAX_SHA_BYTES = 64 * 1024;
 const MAX_REDIRECTS = 5;
 const STAGES = ['checking', 'downloading', 'verifying', 'backing-up', 'installing', 'done'];
 const PROGRESS_INTERVAL_MS = 100;
-// Mirror prefixes, tried in this order after a direct attempt. A prefix is
-// prepended to the full original https://github.com/... URL. ghfast.top is
-// kept as a last resort
-// (commonly reachable from mainland China even when unreachable elsewhere).
+// Mirror prefixes, tried in this order BEFORE any direct attempt
+// (direct github.com is the last resort, not the first try — from
+// mainland China without a VPN it times out and used to drag the
+// whole check down with it). A prefix is prepended to the full
+// original https://github.com/... URL. Mirror content re-verified
+// 2026-12-23: only these two serve a legitimate releases.atom.
 const MIRROR_PREFIXES = [
   'https://gh-proxy.com/',
-  'https://gh-proxy.org/',
-  'https://ghfast.top/'
+  'https://gh-proxy.org/'
 ];
-const CHECK_TIMEOUT_MS = 8000; // hard per-source deadline for check/.sha256
+// Per-source timeouts. Check/.sha256: hard deadline per source.
+// Asset download: socket-stall (inactivity) timeout per source —
+// total download time is unbounded while bytes keep flowing.
+const MIRROR_TIMEOUT_MS = 8000; // each mirror source, at most
+const MANIFEST_TIMEOUT_MS = 5000; // each ota.json manifest source, at most
+const DIRECT_TIMEOUT_MS = 3000; // direct github.com, at most
 
 /**
- * Ordered candidate URLs for one original URL:
- * [{source:'direct', url}, {source:'gh-proxy.com', url:prefix+url}, ...].
- * Only github.com URLs get mirror prefixes (an already
+ * Ordered candidate URLs for one original URL — MIRRORS FIRST, DIRECT
+ * LAST: [{source:'gh-proxy.com', url:prefix+url}, ..., {source:'direct',
+ * url}]. Only github.com URLs get mirror prefixes (an already
  * prefixed or third-party URL is fetched as-is, never double-prefixed).
  * opts.mirrorPrefixes (array) replaces the default list and applies to the
  * URL as given — the test/custom-mirror override. opts.noMirrors disables.
@@ -125,7 +166,7 @@ function buildSourceUrls(urlStr, opts = {}) {
     if (host !== 'github.com') return [direct];
   }
   const prefixes = custom || MIRROR_PREFIXES;
-  const out = [direct];
+  const out = [];
   for (const raw of prefixes) {
     const prefix = String(raw || '').trim();
     if (!prefix) continue;
@@ -137,6 +178,7 @@ function buildSourceUrls(urlStr, opts = {}) {
     } catch (_) { /* keep raw */ }
     out.push({ source, url: normalized + direct.url });
   }
+  out.push(direct); // direct github.com: last resort only
   return out;
 }
 
@@ -174,10 +216,28 @@ async function httpGetWithDeadline(urlStr, opts, timeoutMs) {
   }
 }
 
-function checkTimeoutMs(opts) {
-  if (opts.checkTimeoutMs != null) return opts.checkTimeoutMs;
-  if (opts.timeoutMs != null) return opts.timeoutMs;
-  return CHECK_TIMEOUT_MS;
+function isDirectSource(source) {
+  return source === 'direct' || source === 'direct-atom';
+}
+
+function isManifestSource(source) {
+  return source === 'jsdelivr-manifest' || source === 'pages-manifest';
+}
+
+/**
+ * Per-source timeout: mirrors <= MIRROR_TIMEOUT_MS (8s), manifest
+ * <= MANIFEST_TIMEOUT_MS (5s), direct <= DIRECT_TIMEOUT_MS (3s).
+ * An explicit opts.checkTimeoutMs / opts.timeoutMs may only shorten
+ * it (tests), never lengthen it past the cap.
+ */
+function sourceTimeoutMs(source, opts = {}) {
+  const cap = isDirectSource(source) ? DIRECT_TIMEOUT_MS
+    : (isManifestSource(source) ? MANIFEST_TIMEOUT_MS : MIRROR_TIMEOUT_MS);
+  const requested = opts.checkTimeoutMs != null ? opts.checkTimeoutMs : opts.timeoutMs;
+  if (requested == null) return cap;
+  const n = Number(requested);
+  if (!Number.isFinite(n) || n <= 0) return cap;
+  return Math.min(n, cap);
 }
 
 // ---------------------------------------------------------------- progress
@@ -346,6 +406,11 @@ function httpGet(urlStr, opts = {}, destPath = null, redirectCount = 0) {
       opts.signal.addEventListener('abort', onAbort, { once: true });
     }
     req = lib.get(u, {
+      // agent:false = fresh direct Agent per request. Never inherit a
+      // proxy: Node https/http ignores HTTP(S)_PROXY env vars and the OS
+      // system proxy, and this also bypasses any globalAgent replaced
+      // by the host app. OTA must work with the VPN/proxy OFF.
+      agent: false,
       headers: {
         'User-Agent': opts.userAgent || 'JOVQO-OTA/1.1',
         Accept: opts.accept || '*/*'
@@ -435,12 +500,16 @@ function pickShaAsset(assets, assetName) {
  * checkLatest(currentVersion, repo, opts)
  * repo: 'owner/name'. opts: {assetNameTemplate, githubBase, apiBase,
  *   assetPattern (legacy apiBase path only), timeoutMs, checkTimeoutMs,
- *   mirrorPrefixes, noMirrors, userAgent, allowHttp, signal, onProgress}
+ *   mirrorPrefixes, noMirrors, manifestSources, noManifest,
+ *   userAgent, allowHttp, signal, onProgress}
  *
  * Default path never touches the GitHub REST API (unauthenticated rate
- * limit): (a) direct GET <githubBase>/<repo>/releases/latest without
- * following the redirect, tag parsed from Location; (b) releases.atom via
- * each mirror prefix; (c) releases.atom direct. Asset/.sha256 URLs are
+ * limit), mirrors first / direct last: (a) releases.atom via each
+ * mirror prefix; (b) ota.json manifest via jsDelivr then
+ * jovqo.pages.dev (check only); (c) direct GET
+ * <githubBase>/<repo>/releases/latest without following the
+ * redirect, tag parsed from Location; (d) releases.atom direct.
+ * Asset/.sha256 URLs are
  * built from the tag + assetNameTemplate (placeholders {repoName},
  * {owner}, {version}, {tag}; default DEFAULT_ASSET_NAME_TEMPLATE).
  * opts.githubBase overrides https://github.com (dummy/test servers).
@@ -645,18 +714,157 @@ function processTagRelease(info, base, opts, source) {
   };
 }
 
-/** Default check: direct /releases/latest redirect, then mirrored
- *  releases.atom, then direct releases.atom. No REST API, no rate limit. */
+/** One releases.atom attempt. Returns {result} on a definitive answer
+ *  (update/latest/bad template), {attempt} to record and keep trying,
+ *  or {cancelled: source}. */
+async function tryAtomSource(source, sourceUrl, base, opts) {
+  let res;
+  try {
+    res = await httpGetWithDeadline(sourceUrl,
+      { ...opts, accept: 'application/atom+xml, application/xml, text/xml' },
+      sourceTimeoutMs(source, opts));
+  } catch (err) {
+    if (isAbortError(err) || (opts.signal && opts.signal.aborted)) {
+      return { cancelled: source };
+    }
+    return { attempt: { source, error: err.message } };
+  }
+  if (res.status < 200 || res.status >= 300) {
+    return { attempt: { source, status: res.status } };
+  }
+  const parsed = parseReleaseAtom(res.body.toString('utf8'));
+  if (!parsed) {
+    // A mirror answering 200 with garbage must not end the check.
+    return { attempt: { source, error: 'unparseable response' } };
+  }
+  if (!parsed.tag) {
+    // A real feed with no stable release: counts as a 404 for the
+    // all-sources no_release decision, but a later source may still
+    // know a release this one does not, so keep trying.
+    return { attempt: { source, status: 404 } };
+  }
+  return { result: processTagRelease(parsed, base, opts, source) };
+}
+
+
+/**
+ * Ordered check-only ota.json manifest sources for a repo:
+ * jsDelivr (the repo's own ota.json on main) first, then the
+ * jovqo.pages.dev copy. A manifest only ever supplies a version
+ * number for the check; asset/.sha256 download URLs are still the
+ * canonical github.com ones and downloads never come from here.
+ * opts.manifestSources ([{source, url}] or [url]) replaces the list
+ * (dummy/test servers); opts.noManifest=true disables it. With a
+ * non-github.com opts.githubBase (dummy/test server) and no explicit
+ * manifestSources, no manifest is tried — a dummy check must never
+ * leak to the real manifest hosts.
+ */
+function buildManifestSources(repo, opts = {}) {
+  if (opts.noManifest) return [];
+  if (Array.isArray(opts.manifestSources)) {
+    const out = [];
+    for (const entry of opts.manifestSources) {
+      if (!entry) continue;
+      if (typeof entry === 'string') {
+        let source = entry;
+        try { source = new URL(entry).hostname; } catch (_) { /* keep raw */ }
+        out.push({ source, url: entry });
+      } else if (entry.url) {
+        out.push({ source: String(entry.source || entry.url), url: String(entry.url) });
+      }
+    }
+    return out;
+  }
+  let host = '';
+  try { host = new URL(githubBaseOf(opts)).hostname.toLowerCase(); } catch (_) { return []; }
+  if (host !== 'github.com') return [];
+  const parts = String(repo || '').split('/');
+  if (!parts[0] || !parts[1]) return [];
+  return [
+    { source: 'jsdelivr-manifest',
+      url: `https://cdn.jsdelivr.net/gh/${parts[0]}/${parts[1]}@main/ota.json` },
+    { source: 'pages-manifest',
+      url: `https://jovqo.pages.dev/ota/${parts[1]}.json` }
+  ];
+}
+
+/** ota.json body -> strict "x.y.z" version string, else null.
+ *  Anything else (garbage, missing/non-string version, prerelease)
+ *  is not a manifest answer and the caller falls through. */
+function parseManifestVersion(text) {
+  let data;
+  try { data = JSON.parse(String(text || '')); } catch (_) { return null; }
+  if (!data || typeof data.version !== 'string') return null;
+  const version = data.version.trim().replace(/^v/i, '');
+  if (!/^\d+\.\d+\.\d+$/.test(version)) return null;
+  return version;
+}
+
+/** One ota.json manifest attempt (check only, <= MANIFEST_TIMEOUT_MS).
+ *  Same outcome shape as tryAtomSource. */
+async function tryManifestSource(source, sourceUrl, base, opts) {
+  let res;
+  try {
+    res = await httpGetWithDeadline(sourceUrl,
+      { ...opts, accept: 'application/json', maxBytes: MAX_SHA_BYTES },
+      Math.min(sourceTimeoutMs(source, opts), MANIFEST_TIMEOUT_MS));
+  } catch (err) {
+    if (isAbortError(err) || (opts.signal && opts.signal.aborted)) {
+      return { cancelled: source };
+    }
+    return { attempt: { source, error: err.message } };
+  }
+  if (res.status < 200 || res.status >= 300) {
+    return { attempt: { source, status: res.status } };
+  }
+  const version = parseManifestVersion(res.body.toString('utf8'));
+  if (!version) {
+    return { attempt: { source, error: 'unparseable manifest' } };
+  }
+  return { result: processTagRelease(
+    { tag: `v${version}`, version, name: `v${version}`, notes: '', publishedAt: null },
+    base, opts, source) };
+}
+
+/** Default check, MIRRORS FIRST / DIRECT LAST: (a) releases.atom via
+ * each mirror, (b) ota.json manifest via jsDelivr then
+ * jovqo.pages.dev (check only), (c) direct /releases/latest
+ * redirect, (d) direct releases.atom. No REST API, no rate limit.
+ * Direct github.com from
+ *  mainland China without a VPN times out, so it must never gate the
+ *  check; its timeout is also the shortest (3s vs 8s per mirror). */
 async function checkLatestViaWeb(base, opts) {
   const githubBase = githubBaseOf(opts);
   const attempts = [];
+  const atomUrl = `${githubBase}/${base.repo}/releases.atom`;
+  const atomSources = buildSourceUrls(atomUrl, opts);
+  const mirrorAtomSources = atomSources.filter((x) => x.source !== 'direct');
+  const directAtom = atomSources.find((x) => x.source === 'direct');
 
-  // (a) Direct redirect probe. Mirrors are never used here: they do not
+  // (a) Mirrored atom, each mirror in order.
+  for (const { source, url: sourceUrl } of mirrorAtomSources) {
+    const outcome = await tryAtomSource(source, sourceUrl, base, opts);
+    if (outcome.cancelled) return cancelledCheck(base, outcome.cancelled);
+    if (outcome.result) return outcome.result;
+    attempts.push(outcome.attempt);
+  }
+
+  // (b) Check-only ota.json manifest, jsDelivr then jovqo.pages.dev.
+  // Only reached when every mirror failed; direct is still last.
+  for (const { source, url: sourceUrl } of buildManifestSources(base.repo, opts)) {
+    const outcome = await tryManifestSource(source, sourceUrl, base, opts);
+    if (outcome.cancelled) return cancelledCheck(base, outcome.cancelled);
+    if (outcome.result) return outcome.result;
+    attempts.push(outcome.attempt);
+  }
+
+  // (c) Direct redirect probe. Mirrors are never used here: they do not
   // preserve the /releases/latest -> /releases/tag/<tag> redirect.
   const latestUrl = `${githubBase}/${base.repo}/releases/latest`;
   try {
     const res = await httpGetWithDeadline(latestUrl,
-      { ...opts, accept: 'text/html', noFollowRedirect: true }, checkTimeoutMs(opts));
+      { ...opts, accept: 'text/html', noFollowRedirect: true },
+      sourceTimeoutMs('direct', opts));
     const location = res.headers && res.headers.location;
     if ([301, 302, 303, 307, 308].includes(res.status) && location) {
       const tag = tagFromReleaseLocation(location, latestUrl);
@@ -668,7 +876,7 @@ async function checkLatestViaWeb(base, opts) {
       }
       if (tag && !parsed) {
         // Direct GitHub is authoritative: a latest tag we cannot parse
-        // will not become parseable via a mirror.
+        // will not become parseable via the direct atom feed either.
         return { ...base, status: 'error', reason: 'bad_version', latestVersion: version,
           source: 'direct',
           message: `发布版本号无法识别: ${tag}`,
@@ -679,7 +887,7 @@ async function checkLatestViaWeb(base, opts) {
     } else if (res.status >= 200 && res.status < 300) {
       attempts.push({ source: 'direct', status: res.status, error: 'no redirect from releases/latest' });
     } else {
-      // 404 (no release / no repo), 403/429, 5xx: try the atom sources;
+      // 404 (no release / no repo), 403/429, 5xx: try direct atom;
       // only when EVERY source 404s is it truly "no release".
       attempts.push({ source: 'direct', status: res.status });
     }
@@ -690,41 +898,12 @@ async function checkLatestViaWeb(base, opts) {
     attempts.push({ source: 'direct', error: err.message });
   }
 
-  // (b) Mirrored atom, then (c) direct atom.
-  const atomUrl = `${githubBase}/${base.repo}/releases.atom`;
-  const atomSources = buildSourceUrls(atomUrl, opts);
-  const ordered = [...atomSources.slice(1), { ...atomSources[0], source: 'direct-atom' }];
-  for (const { source, url: sourceUrl } of ordered) {
-    let res;
-    try {
-      res = await httpGetWithDeadline(sourceUrl,
-        { ...opts, accept: 'application/atom+xml, application/xml, text/xml' },
-        checkTimeoutMs(opts));
-    } catch (err) {
-      if (isAbortError(err) || (opts.signal && opts.signal.aborted)) {
-        return cancelledCheck(base, source);
-      }
-      attempts.push({ source, error: err.message });
-      continue;
-    }
-    if (res.status < 200 || res.status >= 300) {
-      attempts.push({ source, status: res.status });
-      continue;
-    }
-    const parsed = parseReleaseAtom(res.body.toString('utf8'));
-    if (!parsed) {
-      // A mirror answering 200 with garbage must not end the check.
-      attempts.push({ source, error: 'unparseable response' });
-      continue;
-    }
-    if (!parsed.tag) {
-      // A real feed with no stable release: counts as a 404 for the
-      // all-sources no_release decision, but a later source may still
-      // know a release this one does not, so keep trying.
-      attempts.push({ source, status: 404 });
-      continue;
-    }
-    return processTagRelease(parsed, base, opts, source);
+  // (d) Direct atom, last resort.
+  if (directAtom) {
+    const outcome = await tryAtomSource('direct-atom', directAtom.url, base, opts);
+    if (outcome.cancelled) return cancelledCheck(base, outcome.cancelled);
+    if (outcome.result) return outcome.result;
+    attempts.push(outcome.attempt);
   }
   return checkFailure(base, attempts);
 }
@@ -740,7 +919,8 @@ async function checkLatestViaApi(base, opts) {
     let res;
     try {
       res = await httpGetWithDeadline(sourceUrl,
-        { ...opts, accept: 'application/vnd.github+json' }, checkTimeoutMs(opts));
+        { ...opts, accept: 'application/vnd.github+json' },
+        sourceTimeoutMs(source, opts));
     } catch (err) {
       if (isAbortError(err) || (opts.signal && opts.signal.aborted)) {
         return cancelledCheck(base, source);
@@ -851,7 +1031,7 @@ function sha256File(filePath) {
  * info: the `update` object from checkLatest (or the whole check result).
  * Downloads the .sha256 first, then the asset to <destDir>/<assetName>.part,
  * verifies SHA-256, and only then renames to <destDir>/<assetName>.
- * Both files go through the mirror fallback chain (direct -> mirrors): a
+ * Both files go through the mirror-first chain (mirrors -> direct last): a
  * failed/interrupted/corrupt attempt restarts from byte 0 on the next
  * source and progress resets (sourceReset event). Verification is never
  * relaxed: when info.expectedSha256 (legacy apiBase digest) is present, the
@@ -907,7 +1087,7 @@ async function downloadVerified(info, destDir, opts = {}) {
       let shaRes;
       try {
         shaRes = await httpGetWithDeadline(sourceUrl,
-          { ...opts, maxBytes: MAX_SHA_BYTES }, checkTimeoutMs(opts));
+          { ...opts, maxBytes: MAX_SHA_BYTES }, sourceTimeoutMs(source, opts));
       } catch (err) {
         if (isAbortError(err) || (opts.signal && opts.signal.aborted)) throw abortError();
         shaAttempts.push({ source, error: err.message });
@@ -973,7 +1153,11 @@ async function downloadVerified(info, destDir, opts = {}) {
       try {
         dl = await httpGet(sourceUrl, {
           ...opts, expectedTotal: totalHint, progressVersion: version,
-          progressSource: source, _tracker: null
+          progressSource: source, _tracker: null,
+          // Socket-stall timeout per source (mirror <=8s, direct <=3s):
+          // a hung source falls through to the next one, while a
+          // progressing download is never cut off by total time.
+          timeoutMs: sourceTimeoutMs(source, { timeoutMs: opts.timeoutMs })
         }, partPath);
       } catch (err) {
         removePart();
@@ -1237,6 +1421,12 @@ module.exports = {
   parseAssetDigest,
   buildSourceUrls,
   MIRROR_PREFIXES,
+  MIRROR_TIMEOUT_MS,
+  MANIFEST_TIMEOUT_MS,
+  buildManifestSources,
+  parseManifestVersion,
+  DIRECT_TIMEOUT_MS,
+  sourceTimeoutMs,
   sha256File,
   parseReleaseAtom,
   buildAssetName,

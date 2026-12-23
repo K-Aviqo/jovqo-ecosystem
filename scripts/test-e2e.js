@@ -434,8 +434,8 @@ async function run() {
 
   // 2. Verify Windows PE32+ .exe binary format
   console.log('\n=== 2. 独立双击 Windows EXE 格式与签名检查 ===');
-  const winExe = path.join(ROOT, 'dist', 'JOVQO-Ecosystem-v1.0.4-win64.exe');
-  assert(fs.existsSync(winExe), '已生成 dist/JOVQO-Ecosystem-v1.0.4-win64.exe');
+  const winExe = path.join(ROOT, 'dist', 'JOVQO-Ecosystem-v1.0.5-win64.exe');
+  assert(fs.existsSync(winExe), '已生成 dist/JOVQO-Ecosystem-v1.0.5-win64.exe');
   if (fs.existsSync(winExe)) {
     const buf = fs.readFileSync(winExe);
     const peOff = buf.readUInt32LE(0x3c);
@@ -471,8 +471,8 @@ async function run() {
     await runCoreSuiteAgainst(nodeBase, 'Node.js', imapTest.port, rateLimitTest.port);
 
     // 4. Auto-bootstrap Standalone Native Go Binary (same codebase as win64.exe)
-    const linuxBin = path.join(ROOT, 'dist', 'JOVQO-Ecosystem-v1.0.4-linux-amd64');
-    assert(fs.existsSync(linuxBin), '已生成同源独立执行档 dist/JOVQO-Ecosystem-v1.0.4-linux-amd64');
+    const linuxBin = path.join(ROOT, 'dist', 'JOVQO-Ecosystem-v1.0.5-linux-amd64');
+    assert(fs.existsSync(linuxBin), '已生成同源独立执行档 dist/JOVQO-Ecosystem-v1.0.5-linux-amd64');
     if (fs.existsSync(linuxBin)) {
       console.log('\n=== 4. 自拉起同源原生 Go 独立执行档（自动选空闲端口 + 独立临时目录）===');
       const goPort = await getFreePort();

@@ -33,8 +33,11 @@ const {
 } = require('../lib/imap-client');
 const ota = require('../lib/ota');
 const OTA_REPO = process.env.JOVQO_OTA_REPO || 'K-Aviqo/jovqo-ecosystem';
-// CI asset naming convention; check uses releases/latest redirect +
-// releases.atom mirrors, never the rate-limited REST API.
+// CI asset naming convention; check is mirror-first/direct-last
+// (mirrored releases.atom -> direct releases/latest -> direct atom),
+// never the rate-limited REST API. ota.js uses Node https with
+// agent:false, so no system/environment proxy is inherited and
+// updates work with the VPN/proxy off. See server/lib/ota.js header.
 const OTA_ASSET_NAME_TEMPLATE = '{repoName}-windows-v{version}.zip';
 const OTA_CURRENT_VERSION = require('../../package.json').version;
 
