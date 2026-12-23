@@ -43,7 +43,7 @@ const OTA_CURRENT_VERSION = require('../../package.json').version;
 // stages carry no byte counts).
 let otaState = {
   running: false, stage: 'idle', downloaded: null, total: null,
-  percent: null, speed: null, eta: null, version: null,
+  percent: null, speed: null, eta: null, version: null, source: null,
   staged: null, reason: null, messageZh: null, messageEn: null,
   startedAt: null, updatedAt: null
 };
@@ -56,9 +56,12 @@ function otaApplyProgressEvent(ev) {
   if (ev.downloaded != null) otaState.downloaded = ev.downloaded;
   if (ev.total != null) otaState.total = ev.total;
   if (ev.percent != null) {
-    otaState.percent = otaState.percent == null
+    // Mirror fallback switch restarts the download: percent resets to 0
+    // instead of being clamped monotonic across sources.
+    otaState.percent = (otaState.percent == null || ev.sourceReset)
       ? ev.percent : Math.max(otaState.percent, ev.percent);
   }
+  if (ev.source !== undefined) otaState.source = ev.source;
   if (ev.speed !== undefined) otaState.speed = ev.speed;
   if (ev.eta !== undefined) otaState.eta = ev.eta;
   if (ev.version) otaState.version = ev.version;
@@ -70,7 +73,7 @@ function otaApplyProgressEvent(ev) {
 function otaResetState(version) {
   otaState = {
     running: true, stage: 'checking', downloaded: 0, total: null,
-    percent: 0, speed: null, eta: null, version: version || null,
+    percent: 0, speed: null, eta: null, version: version || null, source: null,
     staged: null, reason: null, messageZh: null, messageEn: null,
     startedAt: new Date().toISOString(), updatedAt: new Date().toISOString()
   };

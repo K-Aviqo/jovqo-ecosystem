@@ -31,7 +31,28 @@
  *   Windows-script mode emits 'installing' only: backup/replace happen in
  *   the updater script after exit, so no 'done' is claimed before it runs.
  *
+ * Mirror fallback (mainland China, no VPN needed):
+ *   GitHub is often slow/blocked and the unauthenticated API rate limit
+ *   (60 req/hour/IP) makes direct checks fail with HTTP 403. Every GitHub
+ *   URL (github.com / api.github.com only) is therefore tried in order:
+ *   direct -> gh-proxy.com -> gh-proxy.org -> ghfast.top, by prefixing the
+ *   full original URL. Check attempts use a short hard timeout (~8s);
+ *   network errors, timeouts and HTTP 403/429/5xx (and 404, unless every
+ *   source 404s) fall through to the next source. Downloads restart from
+ *   byte 0 on the next source after a failure/interruption (progress
+ *   resets, event.source names the source, sourceReset flags a switch).
+ *   opts.mirrorPrefixes replaces the prefix list (tests/custom mirrors);
+ *   opts.noMirrors=true disables fallback. Results carry `source` and,
+ *   on total failure, an `attempts` summary.
+ *
  * Security notes:
+ *   - Mirrors are transport only; verification is NOT relaxed. The .sha256
+ *     file is fetched through the same fallback chain, and when the
+ *     Release API asset carries a digest (sha256:<hex>, surfaced as
+ *     update.expectedSha256) BOTH the .sha256 content and the downloaded
+ *     file must match that digest. Without a digest the same-name .sha256
+ *     must still verify. Any mismatch deletes the download and refuses;
+ *     no checksum means no update, mirror or not.
  *   - Only https URLs are fetched, except http on loopback (127.0.0.1/localhost/::1)
  *     so local dummy/test servers work. opts.allowHttp=true overrides (tests only).
  *   - Callers must not let a renderer/client supply download URLs: re-run
@@ -52,6 +73,89 @@ const MAX_SHA_BYTES = 64 * 1024;
 const MAX_REDIRECTS = 5;
 const STAGES = ['checking', 'downloading', 'verifying', 'backing-up', 'installing', 'done'];
 const PROGRESS_INTERVAL_MS = 100;
+// Mirror prefixes, tried in this order after a direct attempt. A prefix is
+// prepended to the full original https://github.com/... or
+// https://api.github.com/... URL. ghfast.top is kept as a last resort
+// (commonly reachable from mainland China even when unreachable elsewhere).
+const MIRROR_PREFIXES = [
+  'https://gh-proxy.com/',
+  'https://gh-proxy.org/',
+  'https://ghfast.top/'
+];
+const CHECK_TIMEOUT_MS = 8000; // hard per-source deadline for check/.sha256
+
+/**
+ * Ordered candidate URLs for one original URL:
+ * [{source:'direct', url}, {source:'gh-proxy.com', url:prefix+url}, ...].
+ * Only github.com / api.github.com URLs get mirror prefixes (an already
+ * prefixed or third-party URL is fetched as-is, never double-prefixed).
+ * opts.mirrorPrefixes (array) replaces the default list and applies to the
+ * URL as given — the test/custom-mirror override. opts.noMirrors disables.
+ */
+function buildSourceUrls(urlStr, opts = {}) {
+  const direct = { source: 'direct', url: String(urlStr || '') };
+  if (opts.noMirrors) return [direct];
+  const custom = Array.isArray(opts.mirrorPrefixes) ? opts.mirrorPrefixes : null;
+  if (!custom) {
+    let host = '';
+    try { host = new URL(direct.url).hostname.toLowerCase(); } catch (_) { return [direct]; }
+    if (host !== 'github.com' && host !== 'api.github.com') return [direct];
+  }
+  const prefixes = custom || MIRROR_PREFIXES;
+  const out = [direct];
+  for (const raw of prefixes) {
+    const prefix = String(raw || '').trim();
+    if (!prefix) continue;
+    const normalized = prefix.endsWith('/') ? prefix : `${prefix}/`;
+    let source = normalized;
+    try {
+      const pu = new URL(normalized);
+      source = pu.hostname + (pu.pathname !== '/' ? pu.pathname.replace(/\/+$/, '') : '');
+    } catch (_) { /* keep raw */ }
+    out.push({ source, url: normalized + direct.url });
+  }
+  return out;
+}
+
+function attemptSummary(attempts) {
+  return attempts.map((a) => `${a.source}: ${a.error || `HTTP ${a.status}`}`).join('; ');
+}
+
+/**
+ * Run one buffered request with a hard deadline via AbortController.
+ * A user abort (opts.signal) stays an AbortError; our own deadline becomes
+ * a plain timeout Error so the caller falls through to the next source
+ * instead of treating it as a cancellation.
+ */
+async function httpGetWithDeadline(urlStr, opts, timeoutMs) {
+  throwIfAborted(opts.signal);
+  if (!timeoutMs || timeoutMs <= 0) return httpGet(urlStr, opts);
+  const controller = new AbortController();
+  let timedOut = false;
+  const onUserAbort = () => controller.abort();
+  if (opts.signal && typeof opts.signal.addEventListener === 'function') {
+    opts.signal.addEventListener('abort', onUserAbort, { once: true });
+  }
+  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
+  try {
+    return await httpGet(urlStr, { ...opts, signal: controller.signal, timeoutMs });
+  } catch (err) {
+    if (opts.signal && opts.signal.aborted) throw abortError();
+    if (timedOut) throw new Error(`Request timed out after ${timeoutMs}ms`);
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (opts.signal && typeof opts.signal.removeEventListener === 'function') {
+      opts.signal.removeEventListener('abort', onUserAbort);
+    }
+  }
+}
+
+function checkTimeoutMs(opts) {
+  if (opts.checkTimeoutMs != null) return opts.checkTimeoutMs;
+  if (opts.timeoutMs != null) return opts.timeoutMs;
+  return CHECK_TIMEOUT_MS;
+}
 
 // ---------------------------------------------------------------- progress
 function emitProgress(opts, event) {
@@ -114,7 +218,8 @@ function createProgressTracker(opts) {
         ? Math.max(0, (this.total - downloaded) / this.speed) : null;
       emitProgress(opts, {
         stage: 'downloading', downloaded, total: this.total, percent,
-        speed: this.speed, eta, version: opts.progressVersion || null
+        speed: this.speed, eta, version: opts.progressVersion || null,
+        source: opts.progressSource || null
       });
     }
   };
@@ -304,13 +409,17 @@ function pickShaAsset(assets, assetName) {
 
 /**
  * checkLatest(currentVersion, repo, opts)
- * repo: 'owner/name'. opts: {apiBase, assetPattern, timeoutMs, userAgent, allowHttp}
- * Returns one of:
- *   {status:'update', currentVersion, repo, update:{version, tag, notes,
- *      downloadUrl, sha256Url, assetName, sha256Name, publishedAt, htmlUrl}}
- *   {status:'latest', currentVersion, repo, latestVersion}
+ * repo: 'owner/name'. opts: {apiBase, assetPattern, timeoutMs, checkTimeoutMs,
+ *   mirrorPrefixes, noMirrors, userAgent, allowHttp, signal, onProgress}
+ * Tries direct GitHub, then each mirror prefix (see header). Returns one of:
+ *   {status:'update', currentVersion, repo, source, update:{version, tag, notes,
+ *      downloadUrl, sha256Url, assetName, sha256Name, expectedSha256, source,
+ *      publishedAt, htmlUrl}}
+ *   {status:'latest', currentVersion, repo, latestVersion, source}
  *   {status:'no_release', currentVersion, repo, reason, message, messageEn}
- *   {status:'error', currentVersion, repo, reason, message, messageEn, ...}
+ *      (only when every source 404s, or the release has no usable tag)
+ *   {status:'error', currentVersion, repo, reason, message, messageEn,
+ *      attempts:[{source, status|error}], ...} when every source fails
  * Never throws for network/HTTP problems; never invents a version.
  */
 async function checkLatest(currentVersion, repo, opts = {}) {
@@ -320,11 +429,11 @@ async function checkLatest(currentVersion, repo, opts = {}) {
     emitProgress(opts, {
       stage: result.reason === 'cancelled' ? 'cancelled' : 'failed',
       reason: result.reason, message: result.message, messageEn: result.messageEn,
-      version: result.latestVersion || null
+      version: result.latestVersion || null, source: result.source || null
     });
   } else {
     emitProgress(opts, {
-      stage: 'checking', status: result.status,
+      stage: 'checking', status: result.status, source: result.source || null,
       version: result.update ? result.update.version : (result.latestVersion || null)
     });
   }
@@ -339,66 +448,89 @@ async function checkLatestInner(currentVersion, repo, opts = {}) {
   }
   const apiBase = (opts.apiBase || DEFAULT_API_BASE).replace(/\/+$/, '');
   const url = `${apiBase}/repos/${base.repo}/releases/latest`;
-  let res;
-  try {
-    res = await httpGet(url, { ...opts, accept: 'application/vnd.github+json' });
-  } catch (err) {
-    if (isAbortError(err)) {
-      return { ...base, status: 'error', reason: 'cancelled',
-        message: '已取消检查更新。', messageEn: 'Update check cancelled.' };
+  const sources = buildSourceUrls(url, opts);
+  const attempts = [];
+  for (const { source, url: sourceUrl } of sources) {
+    let res;
+    try {
+      res = await httpGetWithDeadline(sourceUrl,
+        { ...opts, accept: 'application/vnd.github+json' }, checkTimeoutMs(opts));
+    } catch (err) {
+      if (isAbortError(err) || (opts.signal && opts.signal.aborted)) {
+        return { ...base, status: 'error', reason: 'cancelled', source,
+          message: '已取消检查更新。', messageEn: 'Update check cancelled.' };
+      }
+      // Network error / timeout: fall through to the next mirror.
+      attempts.push({ source, error: err.message });
+      continue;
     }
-    return { ...base, status: 'error', reason: 'network',
-      message: `检查更新失败: ${err.message}`, messageEn: `Update check failed: ${err.message}` };
+    if (res.status < 200 || res.status >= 300) {
+      // 403/429 (rate limit), 5xx, and 404 all try the next source; only
+      // when EVERY source answers 404 is it truly "no release".
+      attempts.push({ source, status: res.status });
+      continue;
+    }
+    let rel;
+    try { rel = JSON.parse(res.body.toString('utf8')); } catch (_) {
+      // A mirror answering 200 with garbage must not end the check.
+      attempts.push({ source, error: 'unparseable response' });
+      continue;
+    }
+    return processRelease(rel, base, opts, source);
   }
-  if (res.status === 404) {
-    return { ...base, status: 'no_release', reason: 'not_found',
+  if (attempts.length && attempts.every((a) => a.status === 404)) {
+    return { ...base, status: 'no_release', reason: 'not_found', source: null, attempts,
       message: '暂无已发布的版本。', messageEn: 'No published release yet.' };
   }
-  if (res.status === 403 || res.status === 429) {
-    return { ...base, status: 'error', reason: 'rate_limited', httpStatus: res.status,
-      message: `更新服务限流 (HTTP ${res.status})，请稍后再试。`,
-      messageEn: `Update service rate-limited (HTTP ${res.status}); try again later.` };
-  }
-  if (res.status < 200 || res.status >= 300) {
-    return { ...base, status: 'error', reason: 'http', httpStatus: res.status,
-      message: `检查更新失败 (HTTP ${res.status})。`,
-      messageEn: `Update check failed (HTTP ${res.status}).` };
-  }
-  let rel;
-  try { rel = JSON.parse(res.body.toString('utf8')); } catch (_) {
-    return { ...base, status: 'error', reason: 'bad_json',
-      message: '更新服务返回了无法解析的数据。', messageEn: 'Update service returned unparseable data.' };
-  }
+  const summary = attemptSummary(attempts);
+  const allRateLimited = attempts.length > 0
+    && attempts.every((a) => a.status === 403 || a.status === 429);
+  const anyNetwork = attempts.some((a) => a.error);
+  return { ...base, status: 'error', source: null, attempts,
+    reason: allRateLimited ? 'rate_limited' : (anyNetwork ? 'network' : 'http'),
+    httpStatus: attempts.length ? (attempts[attempts.length - 1].status || null) : null,
+    message: allRateLimited
+      ? `更新服务限流，请稍后再试。(${summary})`
+      : `检查更新失败，所有来源均不可用。(${summary})`,
+    messageEn: allRateLimited
+      ? `Update service rate-limited; try again later. (${summary})`
+      : `Update check failed on every source. (${summary})` };
+}
+
+/** Turn a parsed latest-release JSON into a check result. `source` names
+ *  which transport (direct/mirror) delivered it. */
+function processRelease(rel, base, opts, source) {
   if (!rel || rel.draft || !rel.tag_name) {
-    return { ...base, status: 'no_release', reason: 'no_tag',
+    return { ...base, status: 'no_release', reason: 'no_tag', source,
       message: '暂无已发布的版本。', messageEn: 'No published release yet.' };
   }
   const latestVersion = String(rel.tag_name).replace(/^v/i, '');
   if (!parseVersion(latestVersion)) {
-    return { ...base, status: 'error', reason: 'bad_version', latestVersion,
+    return { ...base, status: 'error', reason: 'bad_version', latestVersion, source,
       message: `发布版本号无法识别: ${rel.tag_name}`,
       messageEn: `Unrecognized release version: ${rel.tag_name}` };
   }
   if (compareVersions(latestVersion, base.currentVersion) <= 0) {
-    return { ...base, status: 'latest', latestVersion,
+    return { ...base, status: 'latest', latestVersion, source,
       message: '已是最新版本。', messageEn: 'You are on the latest version.' };
   }
   const assets = Array.isArray(rel.assets) ? rel.assets : [];
   const asset = pickAsset(assets, opts);
   if (!asset) {
-    return { ...base, status: 'error', reason: 'no_asset', latestVersion,
+    return { ...base, status: 'error', reason: 'no_asset', latestVersion, source,
       message: `新版本 v${latestVersion} 没有可下载的安装包，已拒绝更新。`,
       messageEn: `Release v${latestVersion} has no downloadable asset; update refused.` };
   }
   const sha = pickShaAsset(assets, asset.name);
   if (!sha) {
-    return { ...base, status: 'error', reason: 'missing_sha256', latestVersion,
+    return { ...base, status: 'error', reason: 'missing_sha256', latestVersion, source,
       message: `新版本 v${latestVersion} 缺少 SHA-256 校验文件，已拒绝更新。`,
       messageEn: `Release v${latestVersion} has no SHA-256 checksum file; update refused.` };
   }
   return {
     ...base,
     status: 'update',
+    source,
     update: {
       version: latestVersion,
       tag: rel.tag_name,
@@ -409,6 +541,10 @@ async function checkLatestInner(currentVersion, repo, opts = {}) {
       assetName: asset.name,
       sha256Name: sha.name,
       size: asset.size || null,
+      // Release API asset digest (sha256:<hex>) when GitHub provides it;
+      // downloadVerified requires file AND .sha256 to match it.
+      expectedSha256: parseAssetDigest(asset.digest),
+      source,
       publishedAt: rel.published_at || null,
       htmlUrl: rel.html_url || null
     }
@@ -419,6 +555,20 @@ async function checkLatestInner(currentVersion, repo, opts = {}) {
 function parseSha256Text(text) {
   const m = String(text || '').match(/\b[0-9a-fA-F]{64}\b/);
   return m ? m[0].toLowerCase() : null;
+}
+
+/** Release API asset digest "sha256:<hex>" -> lowercase hex, else null. */
+function parseAssetDigest(digest) {
+  const m = String(digest || '').trim().match(/^sha256:([0-9a-fA-F]{64})$/i);
+  return m ? m[1].toLowerCase() : null;
+}
+
+function normalizeExpectedSha256(update) {
+  if (!update) return null;
+  if (/^[0-9a-fA-F]{64}$/.test(String(update.expectedSha256 || ''))) {
+    return String(update.expectedSha256).toLowerCase();
+  }
+  return parseAssetDigest(update.digest);
 }
 
 function sha256File(filePath) {
@@ -436,12 +586,21 @@ function sha256File(filePath) {
  * info: the `update` object from checkLatest (or the whole check result).
  * Downloads the .sha256 first, then the asset to <destDir>/<assetName>.part,
  * verifies SHA-256, and only then renames to <destDir>/<assetName>.
- * Returns {filePath, sha256, size, assetName, version} on success.
- * Returns null (and deletes the partial download) when the checksum file is
- * missing/unparseable or the checksum does not match. Throws on network/HTTP
- * errors so callers can tell "unreachable" apart from "tampered/corrupt".
+ * Both files go through the mirror fallback chain (direct -> mirrors): a
+ * failed/interrupted/corrupt attempt restarts from byte 0 on the next
+ * source and progress resets (sourceReset event). Verification is never
+ * relaxed: when info.expectedSha256 (Release API digest) is present, the
+ * .sha256 content AND the downloaded file must both equal it; without a
+ * digest the .sha256 content must still match the file. A source serving
+ * a mismatching checksum/file is discarded and the next source tried;
+ * if no source verifies, the download is deleted and null returned.
+ * Returns {filePath, sha256, size, assetName, version, source} on success.
+ * Returns null when no source yields a verifiable checksum/file (missing,
+ * unparseable, or mismatching everywhere). Throws on pure network/HTTP
+ * failure of every source (err.attempts carries the per-source summary)
+ * so callers can tell "unreachable" apart from "tampered/corrupt".
  * opts.onProgress reports downloading/verifying/failed/cancelled events;
- * opts.signal cancels (rejects AbortError, .part deleted).
+ * opts.signal cancels (rejects AbortError, .part deleted, no more sources).
  */
 async function downloadVerified(info, destDir, opts = {}) {
   const update = info && info.update ? info.update : info;
@@ -449,8 +608,9 @@ async function downloadVerified(info, destDir, opts = {}) {
     throw new Error('downloadVerified: missing update info');
   }
   const version = update.version || null;
+  const digest = normalizeExpectedSha256(update);
   if (!update.sha256Url) {
-    // No checksum file -> refuse, download nothing.
+    // No checksum file -> refuse, download nothing (digest or not).
     emitProgress(opts, {
       stage: 'failed', reason: 'missing_sha256', version,
       message: '缺少 SHA-256 校验文件，已拒绝更新。',
@@ -463,57 +623,140 @@ async function downloadVerified(info, destDir, opts = {}) {
   const partPath = path.join(destDir, `${safeName}.part`);
   const finalPath = path.join(destDir, safeName);
   const totalHint = update.size > 0 ? update.size : null;
+  const removePart = () => { try { fs.unlinkSync(partPath); } catch (_) { /* ignore */ } };
   try {
     throwIfAborted(opts.signal);
     emitProgress(opts, {
       stage: 'downloading', downloaded: 0, total: totalHint,
-      percent: totalHint ? 0 : null, speed: 0, eta: null, version
+      percent: totalHint ? 0 : null, speed: 0, eta: null, version, source: null
     });
-    const shaRes = await httpGet(update.sha256Url, { ...opts, maxBytes: MAX_SHA_BYTES });
-    if (shaRes.status < 200 || shaRes.status >= 300) {
-      throw new Error(`Checksum download failed (HTTP ${shaRes.status})`);
+
+    // ---- .sha256 through the fallback chain ----
+    const shaAttempts = [];
+    let expected = null;
+    let shaSource = null;
+    let sawBadSha = false;
+    let sawDigestMismatch = false;
+    for (const { source, url: sourceUrl } of buildSourceUrls(update.sha256Url, opts)) {
+      throwIfAborted(opts.signal);
+      let shaRes;
+      try {
+        shaRes = await httpGetWithDeadline(sourceUrl,
+          { ...opts, maxBytes: MAX_SHA_BYTES }, checkTimeoutMs(opts));
+      } catch (err) {
+        if (isAbortError(err) || (opts.signal && opts.signal.aborted)) throw abortError();
+        shaAttempts.push({ source, error: err.message });
+        continue;
+      }
+      if (shaRes.status < 200 || shaRes.status >= 300) {
+        shaAttempts.push({ source, status: shaRes.status });
+        continue;
+      }
+      const parsed = parseSha256Text(shaRes.body.toString('utf8'));
+      if (!parsed) {
+        sawBadSha = true;
+        shaAttempts.push({ source, error: 'unparseable .sha256' });
+        continue;
+      }
+      if (digest && parsed !== digest) {
+        // Checksum file disagrees with the Release API digest: this
+        // source is stale or tampered; never trust it, try the next.
+        sawDigestMismatch = true;
+        shaAttempts.push({ source, error: '.sha256 does not match release digest' });
+        continue;
+      }
+      expected = parsed;
+      shaSource = source;
+      break;
     }
-    const expected = parseSha256Text(shaRes.body.toString('utf8'));
     if (!expected) {
+      removePart();
+      if (sawDigestMismatch || sawBadSha) {
+        emitProgress(opts, {
+          stage: 'failed', version,
+          reason: sawDigestMismatch ? 'digest_mismatch' : 'bad_sha256',
+          message: sawDigestMismatch
+            ? 'SHA-256 校验文件与发布摘要不一致，已拒绝更新。'
+            : 'SHA-256 校验文件无法解析，已拒绝更新。',
+          messageEn: sawDigestMismatch
+            ? 'SHA-256 checksum file does not match the release digest; update refused.'
+            : 'SHA-256 checksum file unparseable; update refused.'
+        });
+        return null;
+      }
+      const err = new Error(
+        `Checksum download failed on every source (${attemptSummary(shaAttempts)})`);
+      err.attempts = shaAttempts;
+      throw err;
+    }
+
+    // ---- asset through the fallback chain ----
+    const dlAttempts = [];
+    let sawChecksumMismatch = false;
+    const assetSources = buildSourceUrls(update.downloadUrl, opts);
+    for (let i = 0; i < assetSources.length; i++) {
+      const { source, url: sourceUrl } = assetSources[i];
+      throwIfAborted(opts.signal);
+      removePart();
+      // Fresh tracker per source: progress restarts from 0 on a switch.
       emitProgress(opts, {
-        stage: 'failed', reason: 'bad_sha256', version,
-        message: 'SHA-256 校验文件无法解析，已拒绝更新。',
-        messageEn: 'SHA-256 checksum file unparseable; update refused.'
+        stage: 'downloading', downloaded: 0, total: totalHint,
+        percent: totalHint ? 0 : null, speed: 0, eta: null, version,
+        source, sourceReset: i > 0
       });
-      return null;
-    }
-    try { fs.unlinkSync(partPath); } catch (_) { /* not present */ }
-    const dl = await httpGet(update.downloadUrl, {
-      ...opts, expectedTotal: totalHint, progressVersion: version, _tracker: null
-    }, partPath);
-    if (!dl.filePath || dl.status < 200 || dl.status >= 300) {
-      throw new Error(`Asset download failed (HTTP ${dl.status})`);
-    }
-    emitProgress(opts, {
-      stage: 'verifying', downloaded: dl.size, total: dl.size,
-      percent: 100, eta: 0, version
-    });
-    if (dl.sha256 !== expected) {
-      try { fs.unlinkSync(partPath); } catch (_) { /* ignore */ }
+      let dl;
+      try {
+        dl = await httpGet(sourceUrl, {
+          ...opts, expectedTotal: totalHint, progressVersion: version,
+          progressSource: source, _tracker: null
+        }, partPath);
+      } catch (err) {
+        removePart();
+        if (isAbortError(err) || (opts.signal && opts.signal.aborted)) throw abortError();
+        dlAttempts.push({ source, error: err.message });
+        continue; // interrupted/failed: re-download from the next source
+      }
+      if (!dl.filePath || dl.status < 200 || dl.status >= 300) {
+        removePart();
+        dlAttempts.push({ source, status: dl.status });
+        continue;
+      }
       emitProgress(opts, {
-        stage: 'failed', reason: 'checksum_failed',
-        downloaded: dl.size, total: dl.size, percent: 100, version,
+        stage: 'verifying', downloaded: dl.size, total: dl.size,
+        percent: 100, eta: 0, version, source
+      });
+      if (dl.sha256 !== expected || (digest && dl.sha256 !== digest)) {
+        removePart();
+        sawChecksumMismatch = true;
+        dlAttempts.push({ source, error: 'SHA-256 mismatch' });
+        continue; // corrupt/tampered copy: discard, try the next source
+      }
+      fs.renameSync(partPath, finalPath);
+      emitProgress(opts, {
+        stage: 'verifying', verified: true, downloaded: dl.size, total: dl.size,
+        percent: 100, eta: 0, version, source
+      });
+      return {
+        filePath: finalPath, sha256: dl.sha256, size: dl.size,
+        assetName: safeName, version, source, shaSource,
+        expectedSha256: digest
+      };
+    }
+    removePart();
+    if (sawChecksumMismatch) {
+      emitProgress(opts, {
+        stage: 'failed', reason: 'checksum_failed', version,
         message: 'SHA-256 校验失败，更新包已删除，未做任何更改。',
         messageEn: 'SHA-256 verification failed; package deleted, nothing changed.'
       });
-      return null; // checksum mismatch: corrupt or tampered, never keep it
+      return null; // no source verified: corrupt or tampered, never keep it
     }
-    fs.renameSync(partPath, finalPath);
-    emitProgress(opts, {
-      stage: 'verifying', verified: true, downloaded: dl.size, total: dl.size,
-      percent: 100, eta: 0, version
-    });
-    return {
-      filePath: finalPath, sha256: dl.sha256, size: dl.size,
-      assetName: safeName, version
-    };
+    const err = new Error(
+      `Asset download failed on every source (${attemptSummary(dlAttempts)})`);
+    err.attempts = dlAttempts;
+    throw err;
   } catch (err) {
-    try { fs.unlinkSync(partPath); } catch (_) { /* ignore */ }
+    removePart();
     if (isAbortError(err)) {
       emitProgress(opts, {
         stage: 'cancelled', reason: 'cancelled', version,
@@ -726,6 +969,9 @@ module.exports = {
   compareVersions,
   parseVersion,
   parseSha256Text,
+  parseAssetDigest,
+  buildSourceUrls,
+  MIRROR_PREFIXES,
   sha256File,
   DEFAULT_API_BASE
 };
